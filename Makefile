@@ -2,13 +2,26 @@
 # 🚀 MLOps Enterprise Makefile (Zero-Config Deployment)
 # ==============================================================================
 
+# ------------------------------------------------------------------------------
 # 1. Експорт змінних середовища (якщо файл існує)
+# ------------------------------------------------------------------------------
 ifneq (,$(wildcard ./.env))
     include .env
     export $(shell awk -F= '/^[a-zA-Z_]/ {print $$1}' .env)
 endif
 
-# 2. Кросплатформна підтримка ОС та збір інформації про залізо (OS, Arch, RAM)
+# ------------------------------------------------------------------------------
+# 2. Системні змінні (ПЕРЕНЕСЕНО ВГОРУ ДЛЯ ПРАВИЛЬНОЇ ІНІЦІАЛІЗАЦІЇ)
+# ------------------------------------------------------------------------------
+PY_VER := 3.12
+VENV := .venv
+PYTHON_CMD := $(shell command -v python3 2>/dev/null || command -v python 2>/dev/null || echo "python3")
+UV := $(PYTHON_CMD) -m uv
+MIN_RAM_GB := 8
+
+# ------------------------------------------------------------------------------
+# 3. Кросплатформна підтримка ОС та збір інформації про залізо (OS, Arch, RAM)
+# ------------------------------------------------------------------------------
 ifeq ($(OS),Windows_NT)
     OPEN_CMD := start ""
     SYS_OS_NAME := Windows
@@ -31,7 +44,9 @@ else
     endif
 endif
 
-# 3. Кольори для термінала
+# ------------------------------------------------------------------------------
+# 4. Кольори для термінала
+# ------------------------------------------------------------------------------
 CYAN := \033[36m
 GREEN := \033[32m
 YELLOW := \033[33m
@@ -39,15 +54,7 @@ RED := \033[31m
 PURPLE := \033[35m
 RESET := \033[0m
 
-# 4. Системні змінні
-PY_VER := 3.12
-VENV := .venv
-# Динамічно шукаємо доступну команду (python3 або python)
-PYTHON_CMD := $(shell command -v python3 2>/dev/null || command -v python 2>/dev/null || echo "python3")
-UV := $(PYTHON_CMD) -m uv
-MIN_RAM_GB := 8
-
-.PHONY: help check-resources setup clean deep-clean run-hw1 run-hw2 run-hw3 run-hw4 run-hw5 run-fp api-hw1 api-hw2 api-hw3 api-hw4 api-hw5 api-fp
+.PHONY: help check-resources setup clean deep-clean run-hw1 run-hw2 run-hw3 run-hw4 run-hw5 run-fp run-fpo api-hw1 api-hw2 api-hw3 api-hw4 api-hw5 api-fp
 
 # Дефолтна ціль
 help:
@@ -67,6 +74,7 @@ help:
 	@echo "  $(CYAN)make run-hw4$(RESET)      - 🚗 ДЗ №4: Дерева рішень, Ансамблі та аналіз важливих ознак"
 	@echo "  $(CYAN)make run-hw5$(RESET)      - 🏗️  ДЗ №5: KMeans/3D PCA та аналіз рецептур міцності бетону"
 	@echo "  $(CYAN)make run-fp$(RESET)       - 🤼‍♂️ Фінальний проект: Customer Churn Kaggle Challenge"
+	@echo "  $(CYAN)make run-fpo$(RESET)      - 🏆 Фінальний проект: Omni Customer Churn Kaggle Challenge"
 	@echo ""
 	@echo "$(YELLOW)🌐 MLOps: Розгортання Production API (FastAPI):$(RESET)"
 	@echo "  $(GREEN)make api-hw1$(RESET)      - 🏡 ДЗ №1: Мікросервіс California Housing на порту 8000"
@@ -78,7 +86,7 @@ help:
 	@echo "$(CYAN)================================================================================$(RESET)"
 
 # ------------------------------------------------------------------------------
-# 1. ІНІЦІАЛІЗАЦІЯ ІНФРАСТРУКТУРИ ТА ПЕРЕВІРКА ЗАЛІЗА
+# 5. ІНІЦІАЛІЗАЦІЯ ІНФРАСТРУКТУРИ ТА ПЕРЕВІРКА ЗАЛІЗА
 # ------------------------------------------------------------------------------
 check-resources:
 	@echo "$(CYAN)🔍 Аналіз апаратного забезпечення (RAM Validator)...$(RESET)"
@@ -139,7 +147,7 @@ endif
 	@echo "$(GREEN)✅ Setup завершено! Введіть 'make help' для перегляду списку команд.$(RESET)"
 
 # ------------------------------------------------------------------------------
-# 2. ЗАПУСК ПРОЕКТІВ (Marimo Notebooks)
+# 6. ЗАПУСК ПРОЕКТІВ (Marimo Notebooks)
 # ------------------------------------------------------------------------------
 run-hw1:
 	@echo "$(CYAN)🏡 Запуск Marimo для California Housing...$(RESET)"
@@ -163,10 +171,14 @@ run-hw5:
 
 run-fp:
 	@echo "$(CYAN)🤼‍♂️  Запуск Marimo для Kaggle Customer Churn...$(RESET)"
-	PYTHONPATH=. $(VENV_PY) -m marimo edit --watch hw_fp_kaggle/fp_smote_xgb_2.py
+	PYTHONPATH=. $(VENV_PY) -m marimo edit --watch hw_fp_kaggle/fp_smote_xgb.py
+
+run-fpo:
+	@echo "$(CYAN)🏆  Запуск Marimo для Omni Kaggle Customer Churn...$(RESET)"
+	PYTHONPATH=. $(VENV_PY) -m marimo edit --watch hw_fp_kaggle/fp_omni_pipeline.py
 
 # ------------------------------------------------------------------------------
-# 3. ЗАПУСК РОЗГОРТАННЯ MLOps (FastAPI + Scalar)
+# 7. ЗАПУСК РОЗГОРТАННЯ MLOps (FastAPI + Scalar)
 # ------------------------------------------------------------------------------
 api-hw1:
 	@echo "$(CYAN)🚀 Запуск мікросервісу FastAPI (California Housing)...$(RESET)"
@@ -229,7 +241,7 @@ api-fp:
 	@cd models/customer_churn && ../../$(VENV_PY) -m uvicorn api:app --host 0.0.0.0 --port 8000 --reload
 
 # ------------------------------------------------------------------------------
-# 4. ОЧИЩЕННЯ СМІТТЯ ТА КЕШІВ
+# 8. ОЧИЩЕННЯ СМІТТЯ ТА КЕШІВ
 # ------------------------------------------------------------------------------
 clean:
 	@echo "$(YELLOW)🧹 Видалення віртуального середовища та системного кешу...$(RESET)"
