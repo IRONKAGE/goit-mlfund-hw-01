@@ -78,10 +78,13 @@ def configure_dependencies():
 
     # 🧠 Scikit-Learn інфраструктура
     from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
-    from sklearn.base import clone
+    # BaseEstimator, TransformerMixin — потрібні для
+    # CategoricalCaster нижче (щоб той коректно підтримував clone(),
+    # без чого VotingClassifier.fit() падає на власних кроках-пайплайнах)
+    from sklearn.base import clone, BaseEstimator, TransformerMixin
     from sklearn.compose import ColumnTransformer
     from sklearn.impute import SimpleImputer
-    from sklearn.preprocessing import StandardScaler, OrdinalEncoder, OneHotEncoder
+    from sklearn.preprocessing import StandardScaler, OrdinalEncoder, OneHotEncoder, FunctionTransformer
     from sklearn.feature_selection import SelectFromModel
 
     # 🎯 Метрики оцінки
@@ -95,7 +98,8 @@ def configure_dependencies():
     from sklearn.linear_model import LogisticRegression
     from sklearn.ensemble import (
         RandomForestClassifier, HistGradientBoostingClassifier,
-        ExtraTreesClassifier, AdaBoostClassifier, GradientBoostingClassifier
+        ExtraTreesClassifier, AdaBoostClassifier, GradientBoostingClassifier,
+        VotingClassifier
     )
     from xgboost import XGBClassifier
     from lightgbm import LGBMClassifier
@@ -107,11 +111,54 @@ def configure_dependencies():
     # 📦 Серіалізація моделей для MLOps/production
     import joblib
 
+    # Централізований стабільний трансформер для категоріальних
+    # колонок (потрібен у execute_ensemble для Native-гілки ансамблю).
+    # Визначений тут (а не inline у клітинці), щоб бути доступним будь-де
+    # в ноутбуці й проходити через один спільний імпорт-контракт.
+    class CategoricalCaster(BaseEstimator, TransformerMixin):
+        """Приводить НЕ-числові колонки (object/string) до dtype='category'
+        із ЗАФІКСОВАНИМ під час fit() набором категорій.
+
+        Чому не просто FunctionTransformer з лямбдою:
+        1. Stateless-лямбда перевизначає список категорій на КОЖНОМУ виклику
+           transform() — тобто категорія "X" може отримати код 0 на train
+           і код 2 на valid/test. Модель тоді застосовує дерева, натреновані
+           під ІНШЕ кодування, і тихо (без помилки) видає гірші прогнози.
+        2. Визначаємо категоріальні колонки за ФАКТИЧНИМ dtype після
+           препроцесингу, а не за зовнішнім списком імен — бо
+           sklearn.set_config(transform_output="pandas") + ColumnTransformer
+           за замовчуванням перейменовують колонки (додають префікси
+           "cat__"/"num__"), через що порівняння з зовнішнім списком імен
+           непомітно перестає working.
+        3. Успадковує BaseEstimator/TransformerMixin — тому підтримує
+           get_params()/set_params()/clone(), без чого VotingClassifier.fit()
+           (який клонує кожен естіматор-крок) впав би з TypeError.
+        """
+
+        def fit(self, X, y=None):
+            _df = pd.DataFrame(X)
+            self.cat_columns_ = _df.select_dtypes(exclude=['number', 'bool']).columns.tolist()
+            self.categories_ = {
+                c: pd.Index(_df[c].astype(str).unique())
+                for c in self.cat_columns_
+            }
+            return self
+
+        def transform(self, X):
+            _df = pd.DataFrame(X).copy()
+            for c, _cats in self.categories_.items():
+                if c in _df.columns:
+                    _df[c] = _df[c].astype(str).astype(pd.CategoricalDtype(categories=_cats))
+            return _df
+
     # ⚡ Оптимізація пам'яті Pandas (Copy-on-Write)
     pd.options.mode.copy_on_write = True
     sklearn.set_config(transform_output="pandas")
+
+    mo.output.append(mo.center(mo.md("✅ **Усі Бібліотеки, Ядро MLOps та Розширені Алгоритми успішно імпортовано!**")))
     return (
         AdaBoostClassifier,
+        CategoricalCaster,
         ColumnTransformer,
         DummyClassifier,
         ExplainableBoostingClassifier,
@@ -129,6 +176,7 @@ def configure_dependencies():
         SimpleImputer,
         StandardScaler,
         StratifiedKFold,
+        VotingClassifier,
         XGBClassifier,
         accuracy_score,
         balanced_accuracy_score,
@@ -202,6 +250,7 @@ def ui_utilities(mo):
             ]).to_html()
         )
 
+    mo.center(mo.md("✅ **Стиль таблиць встановлено!**"))
     return (style_dataframe,)
 
 
@@ -219,12 +268,12 @@ def initialize_mlops_core(
 
     log_system_info()
     set_global_seed(GLOBAL_SEED)
-    device, device_ui_name = get_hardware_config(global_seed=GLOBAL_SEED)
+    device, _device_ui_name = get_hardware_config(global_seed=GLOBAL_SEED)
     xgb_kwargs, lgbm_kwargs = get_boosting_kwargs(device)
 
-    experiment_name = "fp_kaggle_customer_churn"
-    mlflow.set_experiment(experiment_name)
-    logger.info(f"✅ Налаштовано експеримент MLflow: {experiment_name}")
+    _experiment_name = "fp_kaggle_customer_churn"
+    mlflow.set_experiment(_experiment_name)
+    logger.info(f"✅ Налаштовано експеримент MLflow: {_experiment_name}")
     return GLOBAL_SEED, device, lgbm_kwargs, xgb_kwargs
 
 
@@ -313,11 +362,27 @@ def execute_etl(go, make_subplots, mo, os, smart_read_csv, urllib):
             if not os.path.exists(_filepath):
                 urllib.request.urlretrieve(_github_base + _filename, _filepath)
 
-        df_train = smart_read_csv(_train_path, "Kaggle Train Data", engine="pyarrow")
+        _df_train = smart_read_csv(_train_path, "Kaggle Train Data", engine="pyarrow")
         df_test = smart_read_csv(_test_path, "Kaggle Test Data", engine="pyarrow")
 
-        X_train_full = df_train.drop(columns=['y'])
-        y_train_full = df_train['y']
+        X_train_full = _df_train.drop(columns=['y'])
+        y_train_full = _df_train['y']
+
+        # 🆕 FEATURE ENGINEERING (за прикладом переможців змагання):
+        # 1. Видаляємо ознаки, де ВСІ значення пропущені — вони не несуть
+        #    жодної інформації, тільки "розбавляють" SelectFromModel/EDA
+        _empty_cols = X_train_full.columns[X_train_full.isna().all()].tolist()
+        if _empty_cols:
+            X_train_full = X_train_full.drop(columns=_empty_cols)
+            df_test = df_test.drop(columns=[c for c in _empty_cols if c in df_test.columns])
+
+        # 2. Додаємо нову ознаку "кількість пропусків у рядку". Навіть на
+        #    анонімізованих даних сам ПАТЕРН пропусків часто корелює з
+        #    цільовою змінною (це підтвердили результати колег — саме ця
+        #    проста ознака була частиною їх найкращого рішення)
+        X_train_full['missing_count'] = X_train_full.isna().sum(axis=1)
+        _test_feature_cols = [c for c in df_test.columns if c != 'index']
+        df_test['missing_count'] = df_test[_test_feature_cols].isna().sum(axis=1)
 
         _num_cols = X_train_full.select_dtypes(include=['int64', 'float64']).shape[1]
         _cat_cols = X_train_full.shape[1] - _num_cols
@@ -375,26 +440,26 @@ def generate_eda_report(
     with mo.status.spinner(title="Генерація інтерактивного профайлінгу..."):
         if os.path.exists(_artifact_path):
             with open(_artifact_path, "r", encoding="utf-8") as _f:
-                html_str = _f.read()
+                _html_str = _f.read()
         else:
-            df_eda = X_train_full.copy()
-            df_eda['y'] = y_train_full
+            _df_eda = X_train_full.copy()
+            _df_eda['y'] = y_train_full
 
-            with open(os.devnull, "w") as fnull, contextlib.redirect_stdout(fnull), contextlib.redirect_stderr(fnull):
-                profile = ProfileReport(df_eda, title="Customer Churn Profiling Report", minimal=True, progress_bar=False)
-                html_str = profile.to_html()
+            with open(os.devnull, "w") as _fnull, contextlib.redirect_stdout(_fnull), contextlib.redirect_stderr(_fnull):
+                _profile = ProfileReport(_df_eda, title="Customer Churn Profiling Report", minimal=True, progress_bar=False)
+                _html_str = _profile.to_html()
 
                 for _f in os.listdir(_artifact_dir):
                     if _f.startswith("fp_customer_churn_eda_") and _f.endswith(".html"):
                         try: os.remove(os.path.join(_artifact_dir, _f))
                         except Exception: pass
-                profile.to_file(_artifact_path)
+                _profile.to_file(_artifact_path)
 
-        html_str = re.sub(r'<a\s+([^>]*)href=["\']#([^"\']+)["\']([^>]*)>', r'<a \1 href="javascript:void(0);" data-target="#\2" data-bs-target="#\2" onclick="var el=document.getElementById(\'\2\'); if(el) el.scrollIntoView({behavior: \'smooth\'});" \3>', html_str)
-        safe_html = html.escape(html_str)
+        _html_str = re.sub(r'<a\s+([^>]*)href=["\']#([^"\']+)["\']([^>]*)>', r'<a \1 href="javascript:void(0);" data-target="#\2" data-bs-target="#\2" onclick="var el=document.getElementById(\'\2\'); if(el) el.scrollIntoView({behavior: \'smooth\'});" \3>', _html_str)
+        _safe_html = html.escape(_html_str)
 
-    iframe_css = """<div class="marimo-noscroll-override"></div><style>marimo-cell-output:has(.marimo-noscroll-override),.output-area:has(.marimo-noscroll-override) {max-height: none !important; overflow: visible !important; overflow-y: visible !important;} .smart-eda-iframe {width: 100%; height: 850px; border: 1px solid #e5e7eb; border-radius: 12px; box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1); transition: filter 0.3s ease-in-out, border-color 0.3s ease;} html.dark .smart-eda-iframe, .dark .smart-eda-iframe {filter: invert(90%) hue-rotate(180deg) brightness(1.1); border-color: #333; box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5);}</style>"""
-    html_report = mo.Html(f'{iframe_css}<iframe class="smart-eda-iframe" srcdoc="{safe_html}" sandbox="allow-scripts allow-same-origin"></iframe>')
+    _iframe_css = """<div class="marimo-noscroll-override"></div><style>marimo-cell-output:has(.marimo-noscroll-override),.output-area:has(.marimo-noscroll-override) {max-height: none !important; overflow: visible !important; overflow-y: visible !important;} .smart-eda-iframe {width: 100%; height: 850px; border: 1px solid #e5e7eb; border-radius: 12px; box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1); transition: filter 0.3s ease-in-out, border-color 0.3s ease;} html.dark .smart-eda-iframe, .dark .smart-eda-iframe {filter: invert(90%) hue-rotate(180deg) brightness(1.1); border-color: #333; box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5);}</style>"""
+    html_report = mo.Html(f'{_iframe_css}<iframe class="smart-eda-iframe" srcdoc="{_safe_html}" sandbox="allow-scripts allow-same-origin"></iframe>')
 
     mo.output.append(mo.vstack([mo.center(mo.md("### 📊 Інтерактивний огляд даних (EDA)")), mo.md("<div style='height: 15px;'></div>"), mo.center(mo.md("✅ **Профайлінг успішно згенеровано!** *(Ізольований фрейм готовий до виводу у наступній клітинці)*"))]))
     return (html_report,)
@@ -473,7 +538,7 @@ def model_data_state(
     y_train,
 ):
     _neg, _pos = int((y_train == 0).sum()), int((y_train == 1).sum())
-    scale_pos_weight = _neg / max(_pos, 1)
+    _scale_pos_weight = _neg / max(_pos, 1)
 
     # 🛠️ ДИНАМІЧНА ПОБУДОВА РЕЄСТРУ МОДЕЛЕЙ (залежно від SMOTE-налаштувань)
     _log_reg_steps = [('scaler', StandardScaler())]
@@ -483,6 +548,12 @@ def model_data_state(
 
     # Якщо SMOTE вимкнено в налаштуваннях - ми компенсуємо це вагами (class_weight='balanced')
     _use_weights = 'balanced' if not global_config["use_smote"] else None
+    # Раніше _scale_pos_weight для XGBoost/class_weight для
+    # LightGBM застосовувались БЕЗУМОВНО, навіть коли SMOTE увімкнено. Це —
+    # подвійна компенсація дисбалансу (SMOTE вже вирівняв класи синтетично,
+    # а вага поверх цього ще й перекомпенсує), що часто псує калібрування
+    # ймовірностей. Тепер узгоджено з тим самим перемикачем, що й для RF/ET
+    _use_spw = _scale_pos_weight if not global_config["use_smote"] else 1.0
 
     models_baseline = {
         "Dummy (Mode Baseline)": (1, DummyClassifier(strategy="prior")),
@@ -497,15 +568,18 @@ def model_data_state(
     }
 
     models_boosting = {
-        "HistGradientBoosting (OHE)": (7, HistGradientBoostingClassifier(max_iter=300, random_state=GLOBAL_SEED)),
-        "LightGBM (OHE)": (8, LGBMClassifier(class_weight='balanced', random_state=GLOBAL_SEED, verbosity=-1, **lgbm_kwargs)),
-        "XGBoost (OHE)": (9, XGBClassifier(scale_pos_weight=scale_pos_weight, n_estimators=300, random_state=GLOBAL_SEED, eval_metric='logloss', **xgb_kwargs)),
+        # Раніше не мала ЖОДНОЇ компенсації дисбалансу, навіть
+        # при вимкненому SMOTE (ваш рекомендований дефолт) — class_weight
+        # підтримується з sklearn 1.2+
+        "HistGradientBoosting (OHE)": (7, HistGradientBoostingClassifier(max_iter=300, class_weight=_use_weights, random_state=GLOBAL_SEED)),
+        "LightGBM (OHE)": (8, LGBMClassifier(class_weight=_use_weights, random_state=GLOBAL_SEED, verbosity=-1, **lgbm_kwargs)),
+        "XGBoost (OHE)": (9, XGBClassifier(scale_pos_weight=_use_spw, n_estimators=300, random_state=GLOBAL_SEED, eval_metric='logloss', **xgb_kwargs)),
     }
 
     models_native = {
-        "LightGBM (Native)": (10, LGBMClassifier(class_weight='balanced', random_state=GLOBAL_SEED, verbosity=-1, **lgbm_kwargs)),
-        "XGBoost (Native)": (11, XGBClassifier(scale_pos_weight=scale_pos_weight, n_estimators=300, enable_categorical=True, random_state=GLOBAL_SEED, eval_metric='logloss', **xgb_kwargs)),
-        "Explainable Boosting (EBM)": (12, ExplainableBoostingClassifier(random_state=GLOBAL_SEED, n_jobs=-1))
+        "LightGBM (Native)": (10, LGBMClassifier(class_weight=_use_weights, random_state=GLOBAL_SEED, verbosity=-1, **lgbm_kwargs)),
+        "XGBoost (Native)": (11, XGBClassifier(scale_pos_weight=_use_spw, n_estimators=300, enable_categorical=True, random_state=GLOBAL_SEED, eval_metric='logloss', **xgb_kwargs)),
+        "Explainable Boosting (EBM)": (12, ExplainableBoostingClassifier(interactions=0, random_state=GLOBAL_SEED, n_jobs=-1))
     }
 
     master_registry = {**models_baseline, **models_ensembles, **models_boosting, **models_native}
@@ -516,7 +590,7 @@ def model_data_state(
     get_force_boost, set_force_boost = mo.state(True)
     get_force_nat, set_force_nat = mo.state(True)
 
-    mo.output.append(mo.center(mo.md(f"✅ **{len(master_registry)} алгоритмів завантажено!** (`scale_pos_weight = {scale_pos_weight:.2f}`)")))
+    mo.output.append(mo.center(mo.md(f"✅ **{len(master_registry)} алгоритмів завантажено!** (`scale_pos_weight = {_scale_pos_weight:.2f}`)")))
     return (
         get_force_base,
         get_force_boost,
@@ -547,22 +621,22 @@ def controller_ui(
     models_ensembles,
     models_native,
 ):
-    force_base, force_ens, force_boost, force_nat = get_force_base(), get_force_ens(), get_force_boost(), get_force_nat()
+    _force_base, _force_ens, _force_boost, _force_nat = get_force_base(), get_force_ens(), get_force_boost(), get_force_nat()
 
-    mandatory_models = ["Dummy (Mode Baseline)", list(models_baseline.keys())[1], "XGBoost (Native)"]
-    slow_optional_models = ["AdaBoost (1995)", "Gradient Boosting (Classic)"]
+    _mandatory_models = ["Dummy (Mode Baseline)", list(models_baseline.keys())[1], "XGBoost (Native)"]
+    _slow_optional_models = ["AdaBoost (1995)", "Gradient Boosting (Classic)"]
 
-    def make_cb(name, force_state):
-        is_locked = name in mandatory_models
+    def _make_cb(name, force_state):
+        is_locked = name in _mandatory_models
         if is_locked: default_value = True
-        elif name in slow_optional_models: default_value = False
+        elif name in _slow_optional_models: default_value = True
         else: default_value = force_state
         return mo.ui.checkbox(label=name, value=default_value, disabled=is_locked)
 
-    ui_base = mo.ui.dictionary({f"#{mod_id:02d}": make_cb(name, force_base) for name, (mod_id, _) in models_baseline.items()})
-    ui_ens = mo.ui.dictionary({f"#{mod_id:02d}": make_cb(name, force_ens) for name, (mod_id, _) in models_ensembles.items()})
-    ui_boost = mo.ui.dictionary({f"#{mod_id:02d}": make_cb(name, force_boost) for name, (mod_id, _) in models_boosting.items()})
-    ui_nat = mo.ui.dictionary({f"#{mod_id:02d}": make_cb(name, force_nat) for name, (mod_id, _) in models_native.items()})
+    ui_base = mo.ui.dictionary({f"#{mod_id:02d}": _make_cb(name, _force_base) for name, (mod_id, _) in models_baseline.items()})
+    ui_ens = mo.ui.dictionary({f"#{mod_id:02d}": _make_cb(name, _force_ens) for name, (mod_id, _) in models_ensembles.items()})
+    ui_boost = mo.ui.dictionary({f"#{mod_id:02d}": _make_cb(name, _force_boost) for name, (mod_id, _) in models_boosting.items()})
+    ui_nat = mo.ui.dictionary({f"#{mod_id:02d}": _make_cb(name, _force_nat) for name, (mod_id, _) in models_native.items()})
 
     mo.center(mo.md("✅ **Словники інтерфейсу створено!**"))
     return ui_base, ui_boost, ui_ens, ui_nat
@@ -581,7 +655,7 @@ def view_render(
     ui_ens,
     ui_nat,
 ):
-    def build_group_view(ui_dict, title, set_state_fn):
+    def _build_group_view(ui_dict, title, set_state_fn):
         vals = ui_dict.value
         total = len(vals)
         completed = sum(vals.values())
@@ -592,18 +666,18 @@ def view_render(
         header = mo.center(mo.hstack([icon_button, mo.md(f"**<span style='font-size: 1.05em;'>{title} ({completed}/{total})</span>**")], align="center"))
         return header, completed, total
 
-    h_base, c_base, t_base = build_group_view(ui_base, "Базові 🐣", set_force_base)
-    h_ens, c_ens, t_ens = build_group_view(ui_ens, "Класичні Ансамблі 🥁", set_force_ens)
-    h_boost, c_boost, t_boost = build_group_view(ui_boost, "OHE Бустинг 🚀", set_force_boost)
-    h_nat, c_nat, t_nat = build_group_view(ui_nat, "Нативні & EBM 🫀", set_force_nat)
+    _h_base, _c_base, _t_base = _build_group_view(ui_base, "Базові 🐣", set_force_base)
+    _h_ens, _c_ens, _t_ens = _build_group_view(ui_ens, "Класичні Ансамблі 🥁", set_force_ens)
+    _h_boost, _c_boost, _t_boost = _build_group_view(ui_boost, "OHE Бустинг 🚀", set_force_boost)
+    _h_nat, _c_nat, _t_nat = _build_group_view(ui_nat, "Нативні & EBM 🫀", set_force_nat)
 
-    total_selected, total_all = c_base + c_ens + c_boost + c_nat, t_base + t_ens + t_boost + t_nat
+    _total_selected, _total_all = _c_base + _c_ens + _c_boost + _c_nat, _t_base + _t_ens + _t_boost + _t_nat
 
-    main_header = mo.hstack([mo.md("🎛️ **Конфігуратор алгоритмів (Churn Leaderboard)**"), mo.md(f"<div style='text-align: right; color: #10b981; font-size: 1.1em;'><b>✓ Всього обрано: {total_selected} / {total_all}</b></div>")], justify="space-between", align="center")
+    _main_header = mo.hstack([mo.md("🎛️ **Конфігуратор алгоритмів (Churn Leaderboard)**"), mo.md(f"<div style='text-align: right; color: #10b981; font-size: 1.1em;'><b>✓ Всього обрано: {_total_selected} / {_total_all}</b></div>")], justify="space-between", align="center")
     run_btn = mo.ui.run_button(label="🎭 Запустити тренування пулу моделей", kind="success")
-    v_line = mo.Html("<div style='width: 1px; background-color: #4b5563; min-height: 180px; margin: 0 15px; margin-top: 15px;'></div>")
+    _v_line = mo.Html("<div style='width: 1px; background-color: #4b5563; min-height: 180px; margin: 0 15px; margin-top: 15px;'></div>")
 
-    def build_column(header, ui_group):
+    def _build_column(header, ui_group):
         return mo.vstack([header, mo.md("<div style='height: 10px;'></div>"), mo.vstack([mo.hstack([mo.md(f"`{k}`"), cb], align="center") for k, cb in ui_group.items()], align="start")], align="center")
 
     _css_no_scroll = mo.md('<div class="config-noscroll"></div><style>marimo-cell-output:has(.config-noscroll),.output-area:has(.config-noscroll){max-height: none !important; overflow-y: visible !important; overflow-x: visible !important;}</style>')
@@ -611,7 +685,7 @@ def view_render(
     # Якщо увімкнено Автопілот, ховаємо кнопку, вона не потрібна
     _btn_ui = mo.md("<br>🏎️ *Увімкнено режим Автопілот. Кнопка натиснута автоматично.*") if global_config["autopilot"] else mo.center(run_btn)
 
-    mo.output.append(mo.vstack([_css_no_scroll, mo.center(main_header), mo.hstack([build_column(h_base, ui_base), v_line, build_column(h_ens, ui_ens), v_line, build_column(h_boost, ui_boost), v_line, build_column(h_nat, ui_nat)], justify="space-between", align="start"), mo.md("<br>"), _btn_ui]))
+    mo.output.append(mo.vstack([_css_no_scroll, mo.center(_main_header), mo.hstack([_build_column(_h_base, ui_base), _v_line, _build_column(_h_ens, ui_ens), _v_line, _build_column(_h_boost, ui_boost), _v_line, _build_column(_h_nat, ui_nat)], justify="space-between", align="start"), mo.md("<br>"), _btn_ui]))
     return (run_btn,)
 
 
@@ -682,23 +756,23 @@ def execute_benchmark(
         _X_valid = _X_valid.drop(columns=_cols_to_drop, errors='ignore')
 
         # Перезбираємо локальні списки ознак (щоб не ламати глобальні змінні)
-        num_feats = [c for c in numeric_features if c not in _cols_to_drop]
-        cat_feats = [c for c in categorical_features if c not in _cols_to_drop]
+        _num_feats = [_c for _c in numeric_features if _c not in _cols_to_drop]
+        _cat_feats = [_c for _c in categorical_features if _c not in _cols_to_drop]
     else:
-        num_feats = numeric_features
-        cat_feats = categorical_features
+        _num_feats = numeric_features
+        _cat_feats = categorical_features
 
     _hw_ui = "CUDA GPU" if xgb_kwargs.get("device") == "cuda" else "Apple Silicon (MPS)" if xgb_kwargs.get("device") == "mps" else "Multi-core CPU"
     logger.info("Початок бенчмаркінгу пулу моделей для Customer Churn...")
 
-    selected_names = []
-    for ui_group in [ui_base, ui_ens, ui_boost, ui_nat]:
-        selected_names.extend([id_to_name_map[mod_id] for mod_id, is_sel in ui_group.value.items() if is_sel])
+    _selected_names = []
+    for _ui_group in [ui_base, ui_ens, ui_boost, ui_nat]:
+        _selected_names.extend([id_to_name_map[_mod_id] for _mod_id, is_sel in _ui_group.value.items() if is_sel])
 
-    mo.stop(not selected_names, mo.md("⚠️ **Неможливо запустити: не обрано жодного алгоритму!**"))
+    mo.stop(not _selected_names, mo.md("⚠️ **Неможливо запустити: не обрано жодного алгоритму!**"))
 
-    all_models = [(name, master_registry[name]) for name in selected_names]
-    results, trained_models = [], {}
+    _all_models = [(_name, master_registry[_name]) for _name in _selected_names]
+    _results, trained_models = [], {}
 
     # Раніше перемикач "fill_nan" вимикав імпутер
     # для ВСІХ OHE-моделей одночасно. Це коректно лише для NaN-толерантного
@@ -715,94 +789,104 @@ def execute_benchmark(
         _num_steps_tolerant.append(('imputer', SimpleImputer(strategy='median')))
     _num_steps_tolerant.append(('scaler', StandardScaler()))
 
-    preprocessor_ohe_safe = ColumnTransformer([
-        ('num', ImbPipeline(_num_steps_safe), num_feats),
-        ('cat', ImbPipeline([('imputer', SimpleImputer(strategy='most_frequent')), ('ohe', OneHotEncoder(handle_unknown='ignore', sparse_output=False))]), cat_feats),
+    _preprocessor_ohe_safe = ColumnTransformer([
+        ('num', ImbPipeline(_num_steps_safe), _num_feats),
+        ('cat', ImbPipeline([('imputer', SimpleImputer(strategy='most_frequent')), ('ohe', OneHotEncoder(handle_unknown='ignore', sparse_output=False))]), _cat_feats),
     ])
 
-    preprocessor_ohe_tolerant = ColumnTransformer([
-        ('num', ImbPipeline(_num_steps_tolerant), num_feats),
-        ('cat', ImbPipeline([('imputer', SimpleImputer(strategy='most_frequent')), ('ohe', OneHotEncoder(handle_unknown='ignore', sparse_output=False))]), cat_feats),
+    _preprocessor_ohe_tolerant = ColumnTransformer([
+        ('num', ImbPipeline(_num_steps_tolerant), _num_feats),
+        ('cat', ImbPipeline([('imputer', SimpleImputer(strategy='most_frequent')), ('ohe', OneHotEncoder(handle_unknown='ignore', sparse_output=False))]), _cat_feats),
     ])
 
-    preprocessor_native = ColumnTransformer([
-        ('num', ImbPipeline(_num_steps_tolerant), num_feats),
-        ('cat', ImbPipeline([('imputer', SimpleImputer(strategy='most_frequent'))]), cat_feats),
+    _preprocessor_native = ColumnTransformer([
+        ('num', ImbPipeline(_num_steps_tolerant), _num_feats),
+        ('cat', ImbPipeline([('imputer', SimpleImputer(strategy='most_frequent'))]), _cat_feats),
     ], remainder='drop')
 
-    X_train_ohe_safe = preprocessor_ohe_safe.fit_transform(_X_train)
-    X_valid_ohe_safe = preprocessor_ohe_safe.transform(_X_valid)
+    _X_train_ohe_safe = _preprocessor_ohe_safe.fit_transform(_X_train)
+    _X_valid_ohe_safe = _preprocessor_ohe_safe.transform(_X_valid)
 
     # Навіть у "safe"-гілці, якщо якась колонка була ПОВНІСТЮ
     # пропущена (SimpleImputer не має з чого порахувати медіану/моду), або
     # конкатенація по індексу все ж внесла artefact-NaN — гарантуємо, що жоден
     # NaN не дійде до моделей, які їх не приймають
-    if not isinstance(X_train_ohe_safe, pd.DataFrame):
-        X_train_ohe_safe = pd.DataFrame(X_train_ohe_safe)
-        X_valid_ohe_safe = pd.DataFrame(X_valid_ohe_safe)
+    if not isinstance(_X_train_ohe_safe, pd.DataFrame):
+        _X_train_ohe_safe = pd.DataFrame(_X_train_ohe_safe)
+        _X_valid_ohe_safe = pd.DataFrame(_X_valid_ohe_safe)
 
-    _nan_count = int(X_train_ohe_safe.isna().sum().sum())
+    _nan_count = int(_X_train_ohe_safe.isna().sum().sum())
     if _nan_count > 0:
         logger.warning(f"⚠️ Після 'safe'-препроцесингу знайдено {_nan_count} NaN — застосовую fillna(0) як запобіжник.")
-        X_train_ohe_safe = X_train_ohe_safe.fillna(0)
-        X_valid_ohe_safe = X_valid_ohe_safe.fillna(0)
+        _X_train_ohe_safe = _X_train_ohe_safe.fillna(0)
+        _X_valid_ohe_safe = _X_valid_ohe_safe.fillna(0)
 
-    X_train_ohe_tolerant = preprocessor_ohe_tolerant.fit_transform(_X_train)
-    X_valid_ohe_tolerant = preprocessor_ohe_tolerant.transform(_X_valid)
+    _X_train_ohe_tolerant = _preprocessor_ohe_tolerant.fit_transform(_X_train)
+    _X_valid_ohe_tolerant = _preprocessor_ohe_tolerant.transform(_X_valid)
 
-    X_train_native = pd.DataFrame(preprocessor_native.fit_transform(_X_train), columns=num_feats + cat_feats)
-    X_valid_native = pd.DataFrame(preprocessor_native.transform(_X_valid), columns=num_feats + cat_feats)
+    # pd.DataFrame(готовий_df, columns=...) НЕ перейменовує позиційно —
+    # це РЕІНДЕКСАЦІЯ за мітками. sklearn.set_config
+    # (transform_output="pandas") вже повертає DataFrame з префіксованими
+    # іменами колонок ("num__..."/"cat__..."), а _num_feats/_cat_feats — без
+    # префіксів. Жодна мітка не збігалась → результат був СУЦІЛЬНИМ NaN →
+    # LightGBM/XGBoost (Native) та EBM тренувались на порожніх даних і
+    # передбачали лише мажоритарний клас (Balanced Accuracy рівно 0.5).
+    # Тепер просто беремо готовий DataFrame як є і визначаємо категоріальні
+    # колонки за префіксом "cat__", який ColumnTransformer сам гарантує.
+    _X_train_native = _preprocessor_native.fit_transform(_X_train)
+    _X_valid_native = _preprocessor_native.transform(_X_valid)
 
-    for c in cat_feats:
-        X_train_native[c] = X_train_native[c].astype(str).astype('category')
-        X_valid_native[c] = X_valid_native[c].astype(str).astype(pd.CategoricalDtype(categories=X_train_native[c].cat.categories))
+    _native_cat_cols = [c for c in _X_train_native.columns if c.startswith('cat__')]
+    for _c in _native_cat_cols:
+        _X_train_native[_c] = _X_train_native[_c].astype(str).astype('category')
+        _X_valid_native[_c] = _X_valid_native[_c].astype(str).astype(pd.CategoricalDtype(categories=_X_train_native[_c].cat.categories))
 
     # Усе, чого немає в жодному з двох сетів нижче, автоматично йде у "safe"-гілку —
     # це покриває й динамічну назву "Logistic Regression (SMOTE/Weights)"
     _nan_tolerant_ohe_names = {"HistGradientBoosting (OHE)", "LightGBM (OHE)", "XGBoost (OHE)"}
     _native_names = {"LightGBM (Native)", "XGBoost (Native)", "Explainable Boosting (EBM)"}
 
-    with mo.status.progress_bar(total=len(all_models), title=f"Тренування {len(selected_names)} моделей...", subtitle=f"💎 <b>Engine:</b> {_hw_ui} <br/>⏳ Ініціалізація...", remove_on_exit=True) as bar:
-        for name, (mod_id, _model) in all_models:
-            bar.update(increment=0, subtitle=f"💎 <b>Engine:</b> {_hw_ui} <br/>☣️ <b>Тренуємо:</b> {name}")
+    with mo.status.progress_bar(total=len(_all_models), title=f"Тренування {len(_selected_names)} моделей...", subtitle=f"💎 <b>Engine:</b> {_hw_ui} <br/>⏳ Ініціалізація...", remove_on_exit=True) as _bar:
+        for _name, (_mod_id, _model) in _all_models:
+            _bar.update(increment=0, subtitle=f"💎 <b>Engine:</b> {_hw_ui} <br/>☣️ <b>Тренуємо:</b> {_name}")
 
             # Розумний маршрутизатор наборів даних (3 гілки замість 2)
-            if name in _native_names:
-                _X_train_curr, _X_valid_curr = X_train_native, X_valid_native
-            elif name in _nan_tolerant_ohe_names:
-                _X_train_curr, _X_valid_curr = X_train_ohe_tolerant, X_valid_ohe_tolerant
+            if _name in _native_names:
+                _X_train_curr, _X_valid_curr = _X_train_native, _X_valid_native
+            elif _name in _nan_tolerant_ohe_names:
+                _X_train_curr, _X_valid_curr = _X_train_ohe_tolerant, _X_valid_ohe_tolerant
             else:
-                _X_train_curr, _X_valid_curr = X_train_ohe_safe, X_valid_ohe_safe
+                _X_train_curr, _X_valid_curr = _X_train_ohe_safe, _X_valid_ohe_safe
 
             _model.fit(_X_train_curr, _y_train)
-            y_pred = _model.predict(_X_valid_curr)
-            y_proba = _model.predict_proba(_X_valid_curr)[:, 1] if hasattr(_model, "predict_proba") else (1 / (1 + np.exp(-_model.decision_function(_X_valid_curr))) if hasattr(_model, "decision_function") else y_pred)
+            _y_pred = _model.predict(_X_valid_curr)
+            _y_proba = _model.predict_proba(_X_valid_curr)[:, 1] if hasattr(_model, "predict_proba") else (1 / (1 + np.exp(-_model.decision_function(_X_valid_curr))) if hasattr(_model, "decision_function") else _y_pred)
 
-            _tn, _fp, _fn, _tp = confusion_matrix(_y_valid, y_pred).ravel()
+            _tn, _fp, _fn, _tp = confusion_matrix(_y_valid, _y_pred).ravel()
             _specificity = _tn / (_tn + _fp) if (_tn + _fp) > 0 else 0
 
-            trained_models[name] = _model
-            results.append({
-                "ID": f"#{mod_id:02d}",
-                "Алгоритм": name,
-                "Balanced Acc ⬆️": balanced_accuracy_score(_y_valid, y_pred),
-                "ROC-AUC ⬆️": roc_auc_score(_y_valid, y_proba),
-                "F1-Score ⬆️": f1_score(_y_valid, y_pred, zero_division=0),
+            trained_models[_name] = _model
+            _results.append({
+                "ID": f"#{_mod_id:02d}",
+                "Алгоритм": _name,
+                "Balanced Acc ⬆️": balanced_accuracy_score(_y_valid, _y_pred),
+                "ROC-AUC ⬆️": roc_auc_score(_y_valid, _y_proba),
+                "F1-Score ⬆️": f1_score(_y_valid, _y_pred, zero_division=0),
                 "Specificity ⬆️": _specificity,
-                "Accuracy ⬆️": accuracy_score(_y_valid, y_pred)
+                "Accuracy ⬆️": accuracy_score(_y_valid, _y_pred)
             })
-            bar.update()
+            _bar.update()
 
-    df_results = pd.DataFrame(results).sort_values(by="Balanced Acc ⬆️", ascending=False).reset_index(drop=True)
+    df_results = pd.DataFrame(_results).sort_values(by="Balanced Acc ⬆️", ascending=False).reset_index(drop=True)
     for _col in ["Balanced Acc ⬆️", "ROC-AUC ⬆️", "F1-Score ⬆️", "Specificity ⬆️", "Accuracy ⬆️"]:
         df_results[_col] = df_results[_col].round(4)
     clear_vram(device)
 
     _benchmark_table = mo.ui.table(df_results, selection=None, page_size=50, text_justify_columns={col: "center" for col in df_results.columns}, label="🏆 **Лідерборд алгоритмів (сортовано за Balanced Accuracy — метрика Kaggle):**")
-    champion_name, champion_score = df_results["Алгоритм"].iloc[0], df_results["Balanced Acc ⬆️"].iloc[0]
-    _champion_note = "Це очікувано — сучасний бустинг та ансамблі зазвичай виграють на табличних даних." if any(x in champion_name for x in ["LightGBM", "XGBoost", "Gradient", "EBM"]) else "⚠️ Несподівано: базові моделі обійшли бустинг."
+    _champion_name, _champion_score = df_results["Алгоритм"].iloc[0], df_results["Balanced Acc ⬆️"].iloc[0]
+    _champion_note = "Це очікувано — сучасний бустинг та ансамблі зазвичай виграють на табличних даних." if any(x in _champion_name for x in ["LightGBM", "XGBoost", "Gradient", "EBM"]) else "⚠️ Несподівано: базові моделі обійшли бустинг."
 
-    _champion_card = mo.md(f"> 👑 **Лідер бенчмарку:** `{champion_name}` — Balanced Accuracy на holdout: `{champion_score}`\n>\n> {_champion_note}\n>\n> 💡 **Наступний крок:** У наступному блоці ми передамо найкращу архітектуру на глибоку оптимізацію гіперпараметрів за допомогою Optuna.")
+    _champion_card = mo.md(f"> 👑 **Лідер бенчмарку:** `{_champion_name}` — Balanced Accuracy на holdout: `{_champion_score}`\n>\n> {_champion_note}\n>\n> 💡 **Наступний крок:** У наступному блоці ми передамо найкращу архітектуру на глибоку оптимізацію гіперпараметрів за допомогою Optuna.")
 
     _theme = mo.app_meta().theme
     _template, _text_color = ("plotly_dark", "white") if _theme == "dark" else ("plotly_white", "#1f2937")
@@ -852,7 +936,7 @@ def optuna_ui_controls(champion_selector, global_config, mo):
     _selected_name = champion_selector.value
     _is_tunable = "Dummy" not in _selected_name
 
-    trials_slider = mo.ui.slider(start=5, stop=100, step=1, value=10, show_value=True, label="🛝 **Кількість ітерацій (n_trials):**")
+    trials_slider = mo.ui.slider(start=5, stop=100, step=1, value=20, show_value=True, label="🛝 **Кількість ітерацій (n_trials):**")
     run_optuna_btn = mo.ui.run_button(label=f"💝 Запустити тюнінг для {_selected_name}", kind="success", disabled=not _is_tunable)
 
     _theme = mo.app_meta().theme
@@ -912,7 +996,17 @@ def execute_optuna(
 
     final_tuned_pipeline = None
     best_params = {}
-    study = None
+    _study = None
+
+    # Раніше жоден алгоритм тут не отримував class_weight/
+    # scale_pos_weight ВЗАГАЛІ, навіть коли SMOTE вимкнено (ваш рекомендований
+    # дефолт!) — хоча на лідерборді (розділ 2) та сама модель ЇХ отримувала.
+    # Тобто щойно чемпіон потрапляв у "глибоку оптимізацію", він тюнився і
+    # оцінювався НАОСЛІП до дисбалансу — а саме на це заточена метрика
+    # Balanced Accuracy. Рахуємо тут же, узгоджено з тим самим перемикачем
+    _neg_opt, _pos_opt = int((y_train == 0).sum()), int((y_train == 1).sum())
+    _spw_opt = (_neg_opt / max(_pos_opt, 1)) if not global_config["use_smote"] else 1.0
+    _cw_opt = 'balanced' if not global_config["use_smote"] else None
 
     # 🛑 АВТОПІЛОТ: Якщо увімкнено, ігноруємо стан кнопки і запускаємо тюнінг
     if (run_optuna_btn.value or global_config["autopilot"]) and _is_tunable:
@@ -948,21 +1042,21 @@ def execute_optuna(
                 _bar.update(increment=0, subtitle=f"🏃‍♂️ Ітерація {trial.number + 1} з {trials_slider.value}: Навчання 3-х фолдів...")
 
                 if "XGBoost" in _selected_name:
-                    param = {'n_estimators': trial.suggest_int('n_estimators', 50, 300, step=50), 'max_depth': trial.suggest_int('max_depth', 3, 8), 'learning_rate': trial.suggest_float('learning_rate', 0.005, 0.2, log=True), 'subsample': trial.suggest_float('subsample', 0.5, 0.95), 'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 0.95), 'min_child_weight': trial.suggest_int('min_child_weight', 2, 12), 'gamma': trial.suggest_float('gamma', 1e-4, 1.0, log=True), 'eval_metric': 'logloss', 'random_state': GLOBAL_SEED, 'n_jobs': -1, **xgb_kwargs}
+                    param = {'n_estimators': trial.suggest_int('n_estimators', 50, 300, step=50), 'max_depth': trial.suggest_int('max_depth', 3, 8), 'learning_rate': trial.suggest_float('learning_rate', 0.005, 0.2, log=True), 'subsample': trial.suggest_float('subsample', 0.5, 0.95), 'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 0.95), 'min_child_weight': trial.suggest_int('min_child_weight', 2, 12), 'gamma': trial.suggest_float('gamma', 1e-4, 1.0, log=True), 'scale_pos_weight': _spw_opt, 'eval_metric': 'logloss', 'random_state': GLOBAL_SEED, 'n_jobs': -1, **xgb_kwargs}
                     model_cls = XGBClassifier(**param)
                 elif "LightGBM" in _selected_name:
-                    param = {'n_estimators': trial.suggest_int('n_estimators', 50, 300, step=50), 'max_depth': trial.suggest_int('max_depth', 3, 10), 'learning_rate': trial.suggest_float('learning_rate', 0.005, 0.2, log=True), 'subsample': trial.suggest_float('subsample', 0.5, 0.95), 'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 0.95), 'random_state': GLOBAL_SEED, 'n_jobs': -1, **lgbm_kwargs}
+                    param = {'n_estimators': trial.suggest_int('n_estimators', 50, 300, step=50), 'max_depth': trial.suggest_int('max_depth', 3, 10), 'learning_rate': trial.suggest_float('learning_rate', 0.005, 0.2, log=True), 'subsample': trial.suggest_float('subsample', 0.5, 0.95), 'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 0.95), 'class_weight': _cw_opt, 'random_state': GLOBAL_SEED, 'n_jobs': -1, **lgbm_kwargs}
                     model_cls = LGBMClassifier(**param)
                 elif "Random Forest" in _selected_name:
-                    model_cls = RandomForestClassifier(n_estimators=trial.suggest_int('n_estimators', 50, 300, step=50), max_depth=trial.suggest_int('max_depth', 5, 20), random_state=GLOBAL_SEED, n_jobs=-1)
+                    model_cls = RandomForestClassifier(n_estimators=trial.suggest_int('n_estimators', 50, 300, step=50), max_depth=trial.suggest_int('max_depth', 5, 20), class_weight=_cw_opt, random_state=GLOBAL_SEED, n_jobs=-1)
                 elif "Extra Trees" in _selected_name:
-                    model_cls = ExtraTreesClassifier(n_estimators=trial.suggest_int('n_estimators', 50, 300, step=50), max_depth=trial.suggest_int('max_depth', 5, 25), random_state=GLOBAL_SEED, n_jobs=-1)
+                    model_cls = ExtraTreesClassifier(n_estimators=trial.suggest_int('n_estimators', 50, 300, step=50), max_depth=trial.suggest_int('max_depth', 5, 25), class_weight=_cw_opt, random_state=GLOBAL_SEED, n_jobs=-1)
                 elif "Logistic Regression" in _selected_name:
-                    model_cls = LogisticRegression(C=trial.suggest_float('C', 1e-4, 10.0, log=True), max_iter=1000, solver='saga', random_state=GLOBAL_SEED, n_jobs=-1)
+                    model_cls = LogisticRegression(C=trial.suggest_float('C', 1e-4, 10.0, log=True), max_iter=1000, solver='saga', class_weight=_cw_opt, random_state=GLOBAL_SEED, n_jobs=-1)
                 elif "AdaBoost" in _selected_name:
                     model_cls = AdaBoostClassifier(n_estimators=trial.suggest_int('n_estimators', 50, 300, step=50), learning_rate=trial.suggest_float('learning_rate', 0.01, 1.0, log=True), random_state=GLOBAL_SEED)
                 elif "HistGradient" in _selected_name:
-                    model_cls = HistGradientBoostingClassifier(max_iter=trial.suggest_int('max_iter', 100, 300, step=50), max_depth=trial.suggest_int('max_depth', 3, 15), learning_rate=trial.suggest_float('learning_rate', 0.01, 0.2, log=True), random_state=GLOBAL_SEED)
+                    model_cls = HistGradientBoostingClassifier(max_iter=trial.suggest_int('max_iter', 100, 300, step=50), max_depth=trial.suggest_int('max_depth', 3, 15), learning_rate=trial.suggest_float('learning_rate', 0.01, 0.2, log=True), class_weight=_cw_opt, random_state=GLOBAL_SEED)
                 elif "Gradient Boosting" in _selected_name:
                     model_cls = GradientBoostingClassifier(n_estimators=trial.suggest_int('n_estimators', 100, 300, step=50), max_depth=trial.suggest_int('max_depth', 3, 10), learning_rate=trial.suggest_float('learning_rate', 0.01, 0.2, log=True), random_state=GLOBAL_SEED)
                 elif "Explainable Boosting" in _selected_name:
@@ -988,42 +1082,43 @@ def execute_optuna(
 
                 return np.mean(scores)
 
-            def _progress_callback(study, trial):
-                _bar.update(increment=1, subtitle=f"🌿 Ітерація {trial.number + 1} з {trials_slider.value} | Найкращий Bal. Acc: {study.best_value:.5f}")
+            def _progress_callback(_study, trial):
+                _bar.update(increment=1, subtitle=f"🌿 Ітерація {trial.number + 1} з {trials_slider.value} | Найкращий Bal. Acc: {_study.best_value:.5f}")
 
             _sampler = optuna.samplers.TPESampler(seed=GLOBAL_SEED)
-            study = optuna.create_study(direction="maximize", sampler=_sampler)
-            study.optimize(_objective, n_trials=trials_slider.value, callbacks=[_progress_callback])
+            _study = optuna.create_study(direction="maximize", sampler=_sampler)
+            _study.optimize(_objective, n_trials=trials_slider.value, callbacks=[_progress_callback])
 
-            best_params = study.best_params
+            best_params = _study.best_params
             best_params['random_state'] = GLOBAL_SEED
 
             _bar.update(increment=0, subtitle="💾 Збірка ультимативного пайплайну...")
 
             if "XGBoost" in _selected_name:
-                best_params.update({'eval_metric': 'logloss', 'n_jobs': -1, **xgb_kwargs})
-                final_model = XGBClassifier(**best_params)
+                best_params.update({'scale_pos_weight': _spw_opt, 'eval_metric': 'logloss', 'n_jobs': -1, **xgb_kwargs})
+                _final_model = XGBClassifier(**best_params)
             elif "LightGBM" in _selected_name:
-                best_params.update({'n_jobs': -1, **lgbm_kwargs})
-                final_model = LGBMClassifier(**best_params)
+                best_params.update({'class_weight': _cw_opt, 'n_jobs': -1, **lgbm_kwargs})
+                _final_model = LGBMClassifier(**best_params)
             elif "Random Forest" in _selected_name:
-                best_params['n_jobs'] = -1
-                final_model = RandomForestClassifier(**best_params)
+                best_params.update({'class_weight': _cw_opt, 'n_jobs': -1})
+                _final_model = RandomForestClassifier(**best_params)
             elif "Extra Trees" in _selected_name:
-                best_params['n_jobs'] = -1
-                final_model = ExtraTreesClassifier(**best_params)
+                best_params.update({'class_weight': _cw_opt, 'n_jobs': -1})
+                _final_model = ExtraTreesClassifier(**best_params)
             elif "Logistic Regression" in _selected_name:
-                best_params.update({'max_iter': 1000, 'solver': 'saga', 'n_jobs': -1})
-                final_model = LogisticRegression(**best_params)
+                best_params.update({'max_iter': 1000, 'solver': 'saga', 'class_weight': _cw_opt, 'n_jobs': -1})
+                _final_model = LogisticRegression(**best_params)
             elif "AdaBoost" in _selected_name:
-                final_model = AdaBoostClassifier(**best_params)
+                _final_model = AdaBoostClassifier(**best_params)
             elif "HistGradient" in _selected_name:
-                final_model = HistGradientBoostingClassifier(**best_params)
+                best_params['class_weight'] = _cw_opt
+                _final_model = HistGradientBoostingClassifier(**best_params)
             elif "Gradient Boosting" in _selected_name:
-                final_model = GradientBoostingClassifier(**best_params)
+                _final_model = GradientBoostingClassifier(**best_params)
             elif "Explainable Boosting" in _selected_name:
                 best_params['n_jobs'] = -1
-                final_model = ExplainableBoostingClassifier(**best_params)
+                _final_model = ExplainableBoostingClassifier(**best_params)
             else:
                 raise ValueError(f"Немає мапінгу фінальної моделі для алгоритму: {_selected_name}")
 
@@ -1031,7 +1126,7 @@ def execute_optuna(
             _final_steps = [('preprocessor', _prep), ('feature_selection', _feat_sel)]
             if global_config["use_smote"]:
                 _final_steps.append(('smote', SMOTE(random_state=GLOBAL_SEED)))
-            _final_steps.append(('classifier', final_model))
+            _final_steps.append(('classifier', _final_model))
 
             final_tuned_pipeline = ImbPipeline(_final_steps)
             final_tuned_pipeline.fit(X_train, y_train)
@@ -1040,13 +1135,13 @@ def execute_optuna(
             _safe_run_name = f"Optuna_{_selected_name.replace(' ', '_').replace('(', '').replace(')', '')}"
             with mlflow.start_run(run_name=_safe_run_name):
                 mlflow.log_params(best_params)
-                mlflow.log_metric("CV_Balanced_Accuracy", study.best_value)
+                mlflow.log_metric("CV_Balanced_Accuracy", _study.best_value)
 
                 _trusted_types = ["imblearn.over_sampling._smote.base.SMOTE", "imblearn.pipeline.Pipeline", "numpy.dtype", "xgboost.core.Booster", "xgboost.sklearn.XGBClassifier", "lightgbm.sklearn.LGBMClassifier", "lightgbm.basic.Booster", "collections.OrderedDict", "sklearn.ensemble._forest.RandomForestClassifier", "sklearn.ensemble._forest.ExtraTreesClassifier", "sklearn.linear_model._logistic.LogisticRegression", "sklearn.ensemble._weight_boosting.AdaBoostClassifier", "sklearn.ensemble._hist_gradient_boosting.gradient_boosting.HistGradientBoostingClassifier", "sklearn.ensemble._gb.GradientBoostingClassifier", "interpret.glassbox._ebm._ebm.ExplainableBoostingClassifier"]
                 mlflow.sklearn.log_model(final_tuned_pipeline, artifact_path="champion_pipeline", skops_trusted_types=_trusted_types, pip_requirements=["scikit-learn", "xgboost", "lightgbm", "imbalanced-learn", "interpret"])
 
-            _fig_history = plot_optimization_history(study)
-            try: _fig_params = plot_param_importances(study)
+            _fig_history = plot_optimization_history(_study)
+            try: _fig_params = plot_param_importances(_study)
             except Exception: _fig_params = None
 
             _theme = mo.app_meta().theme
@@ -1059,7 +1154,7 @@ def execute_optuna(
             _plots_ui = mo.hstack([_fig_history, _fig_params], justify="center") if _fig_params else _fig_history
             _css_no_scroll = mo.md('<div class="optuna-noscroll"></div><style>marimo-cell-output:has(.optuna-noscroll),.output-area:has(.optuna-noscroll){max-height: none !important; overflow-y: visible !important;}</style>')
 
-            mo.output.append(mo.vstack([_css_no_scroll, mo.md(f"✅ **Оптимізацію завершено!** Найкраща точність: `{study.best_value:.5f}`<br/>💎 **Залізо:** `{_hw_ui}`"), mo.Html(f"<div style='overflow-x: auto; border: 1px solid {_border}; border-radius: 8px;'>{_params_table}</div>"), _plots_ui]))
+            mo.output.append(mo.vstack([_css_no_scroll, mo.md(f"✅ **Оптимізацію завершено!** Найкраща точність: `{_study.best_value:.5f}`<br/>💎 **Залізо:** `{_hw_ui}`"), mo.Html(f"<div style='overflow-x: auto; border: 1px solid {_border}; border-radius: 8px;'>{_params_table}</div>"), _plots_ui]))
     return best_params, final_tuned_pipeline
 
 
@@ -1137,8 +1232,8 @@ def execute_manual_override(
     mo.stop(not final_tuned_pipeline, mo.md("⏳"))
 
     _selected_name = champion_selector.value
-    ultimate_params = best_params.copy()
-    ultimate_pipeline = final_tuned_pipeline
+    _ultimate_params = best_params.copy()
+    hitl_pipeline = final_tuned_pipeline
 
     # 🛑 АВТОПІЛОТ: Ігноруємо ручні налаштування і йдемо далі
     if not override_switch.value or global_config["autopilot"]:
@@ -1148,37 +1243,37 @@ def execute_manual_override(
 
         if test_manual_btn.value:
             with mo.status.spinner("Оцінюємо ручні параметри (Stratified 3-Fold CV)..."):
-                manual_params = best_params.copy()
-                for k, v in manual_sliders.value.items(): manual_params[k] = v
-                manual_params['random_state'] = GLOBAL_SEED
+                _manual_params = best_params.copy()
+                for _k, _v in manual_sliders.value.items(): _manual_params[_k] = _v
+                _manual_params['random_state'] = GLOBAL_SEED
 
                 _eval_xgb_kwargs, _eval_lgbm_kwargs = xgb_kwargs.copy(), lgbm_kwargs.copy()
                 _eval_xgb_kwargs['n_jobs'], _eval_lgbm_kwargs['n_jobs'] = 1, 1
 
                 if "XGBoost" in _selected_name:
-                    manual_params.update({'eval_metric': 'logloss', **_eval_xgb_kwargs})
-                    eval_model = XGBClassifier(**manual_params)
+                    _manual_params.update({'eval_metric': 'logloss', **_eval_xgb_kwargs})
+                    _eval_model = XGBClassifier(**_manual_params)
                 elif "LightGBM" in _selected_name:
-                    manual_params.update({**_eval_lgbm_kwargs})
-                    eval_model = LGBMClassifier(**manual_params)
+                    _manual_params.update({**_eval_lgbm_kwargs})
+                    _eval_model = LGBMClassifier(**_manual_params)
                 elif "Random Forest" in _selected_name:
-                    manual_params['n_jobs'] = 1
-                    eval_model = RandomForestClassifier(**manual_params)
+                    _manual_params['n_jobs'] = 1
+                    _eval_model = RandomForestClassifier(**_manual_params)
                 elif "Extra Trees" in _selected_name:
-                    manual_params['n_jobs'] = 1
-                    eval_model = ExtraTreesClassifier(**manual_params)
+                    _manual_params['n_jobs'] = 1
+                    _eval_model = ExtraTreesClassifier(**_manual_params)
                 elif "Logistic Regression" in _selected_name:
-                    manual_params.update({'solver': 'saga', 'n_jobs': 1})
-                    eval_model = LogisticRegression(**manual_params)
+                    _manual_params.update({'solver': 'saga', 'n_jobs': 1})
+                    _eval_model = LogisticRegression(**_manual_params)
                 elif "AdaBoost" in _selected_name:
-                    eval_model = AdaBoostClassifier(**manual_params)
+                    _eval_model = AdaBoostClassifier(**_manual_params)
                 elif "HistGradient" in _selected_name:
-                    eval_model = HistGradientBoostingClassifier(**manual_params)
+                    _eval_model = HistGradientBoostingClassifier(**_manual_params)
                 elif "Gradient Boosting" in _selected_name:
-                    eval_model = GradientBoostingClassifier(**manual_params)
+                    _eval_model = GradientBoostingClassifier(**_manual_params)
                 elif "Explainable Boosting" in _selected_name:
-                    manual_params['n_jobs'] = 1
-                    eval_model = ExplainableBoostingClassifier(**manual_params)
+                    _manual_params['n_jobs'] = 1
+                    _eval_model = ExplainableBoostingClassifier(**_manual_params)
                 else:
                     raise ValueError(f"Немає мапінгу для алгоритму: {_selected_name}")
 
@@ -1196,55 +1291,55 @@ def execute_manual_override(
                 _X_train_sel = _feat_sel.fit_transform(_X_train_prep, y_train)
 
                 _X_train_opt, _y_train_opt = pd.DataFrame(_X_train_sel), y_train.reset_index(drop=True)
-                cv, scores = StratifiedKFold(n_splits=3, shuffle=True, random_state=GLOBAL_SEED), []
+                _cv, _scores = StratifiedKFold(n_splits=3, shuffle=True, random_state=GLOBAL_SEED), []
 
-                for train_idx, val_idx in cv.split(_X_train_opt, _y_train_opt):
-                    X_tr, X_val = _X_train_opt.iloc[train_idx].copy(), _X_train_opt.iloc[val_idx].copy()
-                    y_tr, y_val = _y_train_opt.iloc[train_idx].copy(), _y_train_opt.iloc[val_idx].copy()
+                for _train_idx, _val_idx in _cv.split(_X_train_opt, _y_train_opt):
+                    _X_tr, _X_val = _X_train_opt.iloc[_train_idx].copy(), _X_train_opt.iloc[_val_idx].copy()
+                    _y_tr, _y_val = _y_train_opt.iloc[_train_idx].copy(), _y_train_opt.iloc[_val_idx].copy()
 
                     if global_config["use_smote"]:
-                        X_tr_fit, y_tr_fit = SMOTE(random_state=GLOBAL_SEED).fit_resample(X_tr, y_tr)
+                        _X_tr_fit, _y_tr_fit = SMOTE(random_state=GLOBAL_SEED).fit_resample(_X_tr, _y_tr)
                     else:
-                        X_tr_fit, y_tr_fit = X_tr, y_tr
+                        _X_tr_fit, _y_tr_fit = _X_tr, _y_tr
 
-                    eval_model.fit(X_tr_fit, y_tr_fit)
-                    scores.append(balanced_accuracy_score(y_val, eval_model.predict(X_val)))
+                    _eval_model.fit(_X_tr_fit, _y_tr_fit)
+                    _scores.append(balanced_accuracy_score(_y_val, _eval_model.predict(_X_val)))
 
-                manual_score = np.mean(scores)
+                _manual_score = np.mean(_scores)
 
-                _prod_params = manual_params.copy()
+                _prod_params = _manual_params.copy()
                 if "XGBoost" in _selected_name:
                     _prod_params.update({'eval_metric': 'logloss', 'n_jobs': -1, **xgb_kwargs})
-                    prod_model = XGBClassifier(**_prod_params)
+                    _prod_model = XGBClassifier(**_prod_params)
                 elif "LightGBM" in _selected_name:
                     _prod_params.update({'n_jobs': -1, **lgbm_kwargs})
-                    prod_model = LGBMClassifier(**_prod_params)
+                    _prod_model = LGBMClassifier(**_prod_params)
                 elif "Random Forest" in _selected_name:
                     _prod_params['n_jobs'] = -1
-                    prod_model = RandomForestClassifier(**_prod_params)
+                    _prod_model = RandomForestClassifier(**_prod_params)
                 elif "Extra Trees" in _selected_name:
                     _prod_params['n_jobs'] = -1
-                    prod_model = ExtraTreesClassifier(**_prod_params)
+                    _prod_model = ExtraTreesClassifier(**_prod_params)
                 elif "Logistic Regression" in _selected_name:
                     _prod_params['n_jobs'] = -1
-                    prod_model = LogisticRegression(**_prod_params)
+                    _prod_model = LogisticRegression(**_prod_params)
                 elif "Explainable Boosting" in _selected_name:
                     _prod_params['n_jobs'] = -1
-                    prod_model = ExplainableBoostingClassifier(**_prod_params)
+                    _prod_model = ExplainableBoostingClassifier(**_prod_params)
                 else:
                     # AdaBoost / HistGradient / Gradient Boosting (Classic) вже
                     # навчені без внутрішньої паралелізації — прод-версія ідентична
-                    prod_model = eval_model
+                    _prod_model = _eval_model
 
                 _final_steps = [('preprocessor', _prep), ('feature_selection', _feat_sel)]
                 if global_config["use_smote"]: _final_steps.append(('smote', SMOTE(random_state=GLOBAL_SEED)))
-                _final_steps.append(('classifier', prod_model))
+                _final_steps.append(('classifier', _prod_model))
 
-                manual_pipeline = ImbPipeline(_final_steps)
-                manual_pipeline.fit(X_train, y_train)
+                _manual_pipeline = ImbPipeline(_final_steps)
+                _manual_pipeline.fit(X_train, y_train)
 
-                ultimate_params, ultimate_pipeline = _prod_params, manual_pipeline
-                _manual_result_ui = mo.md(f"<div style='padding: 10px; border-left: 4px solid #f59e0b; background: rgba(128,128,128,0.1); margin-top: 15px;'>⚖️ **Результат ручного налаштування:** `Balanced Acc = {manual_score:.5f}`. Ультимативний пайплайн оновлено!</div>")
+                _ultimate_params, hitl_pipeline = _prod_params, _manual_pipeline
+                _manual_result_ui = mo.md(f"<div style='padding: 10px; border-left: 4px solid #f59e0b; background: rgba(128,128,128,0.1); margin-top: 15px;'>⚖️ **Результат ручного налаштування:** `Balanced Acc = {_manual_score:.5f}`. Ультимативний пайплайн оновлено!</div>")
 
         _sliders_ui = mo.vstack(list(manual_sliders.values()), align="stretch")
         _ui_content = mo.vstack([mo.md("🛠️ **Налаштування архітектури:**"), _sliders_ui, mo.md("<br>"), test_manual_btn, _manual_result_ui])
@@ -1253,13 +1348,348 @@ def execute_manual_override(
     _bg, _border = ("#1f2937", "#4b5563") if _theme == "dark" else ("#f9fafb", "#e5e7eb")
 
     mo.output.append(mo.md(f"""<div style="padding: 20px; border: 1px solid {_border}; border-radius: 8px; background-color: {_bg}; margin-top: 15px;"><h3 style="margin-top: 0; color: #f59e0b; display: flex; align-items: center; gap: 10px;">🧑‍💻 Режим Архітектора (Human-in-the-Loop) {override_switch}</h3><p>Машина сліпо женеться за тисячними долями метрики і може перенавчити модель. Увімкніть перемикач, щоб примусово зрізати глибину дерев або зменшити швидкість навчання.</p>{_ui_content}</div>"""))
-    return (ultimate_pipeline,)
+    return (hitl_pipeline,)
 
 
 @app.cell(hide_code=True)
-def header_thresholds(mo):
+def header_ensemble(mo):
     mo.md("""
-    <h2 align="center"><b>🎯 5. Калібрування порогів <i>(Cost-Sensitive Thresholding)</i></b></h2>
+    <h2 align="center"><b>🗳️ 4.5. Ансамбль-Білдер <i>(Voting Ensemble)</i></b></h2>
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def ensemble_mode_ui(hitl_pipeline, mo):
+    mo.stop(not hitl_pipeline, mo.center(mo.md("⏳ **Очікування:** Спочатку завершіть розділи 3–4 (Optuna + Режим Архітектора).")))
+
+    ensemble_mode = mo.ui.radio(
+        options=["Не використовувати (одна модель)", "🤖 Авто (Топ-3 з Лідерборду)", "🧑‍💻 Ручний (своя послідовність)"],
+        value="Не використовувати (одна модель)",
+        label="🗳️ **Режим ансамблювання:**",
+    )
+
+    _theme = mo.app_meta().theme
+    _bg, _border = ("#1f2937", "#4b5563") if _theme == "dark" else ("#f9fafb", "#e5e7eb")
+
+    mo.output.append(mo.md(f"""
+    <div style="padding: 20px; border: 1px solid {_border}; border-radius: 8px; background-color: {_bg};">
+        <p>За прикладом переможців змагання: <b>Voting-ансамбль</b> кількох алгоритмів часто дає +1-2% Balanced Accuracy порівняно з однією моделлю за рахунок усереднення помилок різних архітектур.</p>
+        <ul style="margin-bottom: 15px;">
+            <li><b>🤖 Авто:</b> бере 3 найкращі алгоритми з Лідерборду (розділ 2) автоматично.</li>
+            <li><b>🧑‍💻 Ручний:</b> оберіть до 5 алгоритмів у будь-якому порядку — можна обирати той самий алгоритм кілька разів (кожен повтор отримує інший <code>random_state</code>, тож для моделей із внутрішньою випадковістю — RandomForest, ExtraTrees, LightGBM, XGBoost — це діє як міні-беггінг; для повністю детермінованих моделей повтор просто підсилює вагу цього "голосу").</li>
+        </ul>
+        <div>{ensemble_mode}</div>
+    </div>
+    """))
+    return (ensemble_mode,)
+
+
+@app.cell(hide_code=True)
+def ensemble_slots_ui(ensemble_mode, master_registry, mo):
+    _is_manual = ensemble_mode.value == "🧑‍💻 Ручний (своя послідовність)"
+    _is_auto = ensemble_mode.value == "🤖 Авто (Топ-3 з Лідерборду)"
+
+    _N_ENSEMBLE_SLOTS = 5
+    _slot_options = ["— Немає —"] + list(master_registry.keys())
+
+    manual_slots = mo.ui.dictionary({
+        f"slot_{i+1}": mo.ui.dropdown(options=_slot_options, value="— Немає —", label=f"Слот {i+1}")
+        for i in range(_N_ENSEMBLE_SLOTS)
+    })
+
+    run_ensemble_btn = mo.ui.run_button(label="🗳️ Зібрати та оцінити ансамбль", kind="success")
+
+    if _is_manual:
+        mo.output.append(mo.vstack([
+            mo.md("**Оберіть алгоритми для кожного слоту (порожні слоти ігноруються, повтори дозволені):**"),
+            mo.hstack(list(manual_slots.values()), justify="start", wrap=True),
+            mo.center(run_ensemble_btn),
+        ]))
+    elif _is_auto:
+        mo.output.append(mo.center(run_ensemble_btn))
+    else:
+        mo.output.append(mo.md("<i>Ансамблювання вимкнено — далі використовується одна модель з розділів 3–4.</i>"))
+    return manual_slots, run_ensemble_btn
+
+
+@app.cell(hide_code=True)
+def execute_ensemble(
+    CategoricalCaster,
+    ColumnTransformer,
+    GLOBAL_SEED,
+    ImbPipeline,
+    OneHotEncoder,
+    SMOTE,
+    SelectFromModel,
+    SimpleImputer,
+    StandardScaler,
+    VotingClassifier,
+    XGBClassifier,
+    X_train,
+    X_valid,
+    balanced_accuracy_score,
+    categorical_features,
+    champion_selector,
+    clone,
+    df_results,
+    ensemble_mode,
+    global_config,
+    go,
+    hitl_pipeline,
+    logger,
+    manual_slots,
+    master_registry,
+    mo,
+    np,
+    numeric_features,
+    run_ensemble_btn,
+    xgb_kwargs,
+    y_train,
+    y_valid,
+):
+    _mode = ensemble_mode.value
+    _champion_name = champion_selector.value
+
+    # За замовчуванням — результат Optuna + HITL без змін (повна зворотна сумісність)
+    ultimate_pipeline = hitl_pipeline
+    ultimate_pipeline_label = _champion_name
+
+    if _mode == "Не використовувати (одна модель)":
+        mo.output.append(mo.center(mo.md(f"ℹ️ Ансамблювання вимкнено. `ultimate_pipeline` = **{_champion_name}** (з розділів 3–4).")))
+    else:
+        mo.stop(
+            not run_ensemble_btn.value and not global_config["autopilot"],
+            mo.center(mo.md("### ⏳ Натисніть 'Зібрати та оцінити ансамбль', коли будете готові.")),
+        )
+
+        # 1. Визначаємо учасників ансамблю
+        if _mode == "🤖 Авто (Топ-3 з Лідерборду)":
+            _member_names = df_results["Алгоритм"].tolist()[:3]
+        else:
+            _member_names = [v for v in manual_slots.value.values() if v != "— Немає —"]
+
+        mo.stop(len(_member_names) < 2, mo.md("⚠️ **Потрібно щонайменше 2 алгоритми для ансамблю.** Оберіть більше слотів або перемкніться на Авто."))
+
+        # 🛠️ Скидаємо індекси
+        _X_train_res = X_train.reset_index(drop=True)
+        _X_valid_res = X_valid.reset_index(drop=True)
+        _y_train_res = y_train.reset_index(drop=True)
+        _y_valid_res = y_valid.reset_index(drop=True)
+
+        # 🚨 АНТИ-КРАШ ФІКС для HistGradientBoosting
+        _nunique = _X_train_res.nunique(dropna=False)
+        _cols_to_drop = _nunique[_nunique <= 1].index
+        if len(_cols_to_drop) > 0:
+            logger.warning(f"🗑️ Видалено {len(_cols_to_drop)} константних колонок (захист від крашу HistGradient).")
+            _X_train_res = _X_train_res.drop(columns=_cols_to_drop)
+            _X_valid_res = _X_valid_res.drop(columns=_cols_to_drop, errors='ignore')
+            _num_feats = [c for c in numeric_features if c not in _cols_to_drop]
+            _cat_feats = [c for c in categorical_features if c not in _cols_to_drop]
+        else:
+            _num_feats = numeric_features
+            _cat_feats = categorical_features
+
+        with mo.status.spinner(title=f"🗳️ Збираємо ансамбль з {len(_member_names)} моделей..."):
+            logger.info(f"Побудова Voting Ensemble: {_member_names}")
+
+            # 2. Спільний препроцесинг (OHE) для ВСІХ учасників ансамблю.
+            # Свідоме спрощення: жертвуємо перевагою "нативних" категорій
+            # LightGBM/XGBoost заради єдиної, простої архітектури пайплайну,
+            # сумісної з рештою ноутбука (Threshold Tuning, SHAP, MLOps)
+            _num_steps_safe = [('imputer', SimpleImputer(strategy='median')), ('scaler', StandardScaler())]
+            _num_steps_tolerant = []
+            if global_config["fill_nan"]:
+                _num_steps_tolerant.append(('imputer', SimpleImputer(strategy='median')))
+            _num_steps_tolerant.append(('scaler', StandardScaler()))
+
+            _preprocessor_ohe_safe = ColumnTransformer([
+                ('num', ImbPipeline(_num_steps_safe), _num_feats),
+                ('cat', ImbPipeline([('imputer', SimpleImputer(strategy='most_frequent')), ('ohe', OneHotEncoder(handle_unknown='ignore', sparse_output=False))]), _cat_feats),
+            ])
+
+            _preprocessor_native = ColumnTransformer([
+                ('num', ImbPipeline(_num_steps_tolerant), _num_feats),
+                ('cat', ImbPipeline([('imputer', SimpleImputer(strategy='most_frequent'))]), _cat_feats),
+            ], remainder='drop')
+
+            # enable_categorical=True. Без цього
+            # SelectFromModel падав з ValueError одразу, як тільки Native-гілка
+            # (LightGBM/XGBoost/EBM Native) подавала йому колонки dtype='category'
+            _feat_sel = SelectFromModel(XGBClassifier(n_estimators=30, random_state=GLOBAL_SEED, enable_categorical=True, **xgb_kwargs), threshold='median')
+            _native_names = {"LightGBM (Native)", "XGBoost (Native)", "Explainable Boosting (EBM)"}
+
+            # _fillna_zeros був локальною
+            # функцією всередині цієї клітинки. joblib/pickle серіалізує
+            # функції за посиланням (модуль+ім'я), а не за вмістом — і не
+            # може "знайти" функцію, вкладену в тіло іншої функції, навіть
+            # якщо вона реально виконувалась (саме це й ловив traceback:
+            # "it's not found as __main__._cell_..._fillna_zeros"). Замінено
+            # на вбудований SimpleImputer — робить те саме (NaN → 0), але це
+            # звичайний клас sklearn, повністю pickle-сумісний за визначенням.
+            _nan_catcher = SimpleImputer(strategy='constant', fill_value=0)
+
+            def _clone_with_seed(name, seed_offset):
+                _base = clone(master_registry[name][1])
+                _new_seed = GLOBAL_SEED + seed_offset
+                try:
+                    _base.set_params(random_state=_new_seed)
+                except Exception:
+                    try:
+                        _rs_keys = [k for k in _base.get_params() if k.endswith('random_state')]
+                        if _rs_keys:
+                            _base.set_params(**{_rs_keys[0]: _new_seed})
+                    except Exception:
+                        pass  # Модель без random_state (напр. Dummy) — диверсифікація тут не критична
+                return _base
+
+            def _find_param_key(params_dict, target_name):
+                if target_name in params_dict: return target_name
+                _candidates = [k for k in params_dict if k.endswith(f"__{target_name}")]
+                return _candidates[0] if _candidates else None
+
+            def _diversify_repeat(estimator, seed_offset):
+                # 🆕 Для ПОВТОРНОГО використання того самого алгоритму — самого
+                # random_state часто НЕДОСТАТНЬО (напр. XGBoost/LightGBM з
+                # subsample=1.0 за замовчуванням майже детерміновані: seed
+                # впливає хіба що на tie-breaking). Тут явно впорскуємо легке
+                # bagging-стиль варіювання рядків/ознак, де модель це підтримує,
+                # щоб повтор ніс РЕАЛЬНУ диверсифікацію незалежно від типу моделі
+                _rng = np.random.RandomState(GLOBAL_SEED + seed_offset)
+                _params = estimator.get_params()
+                _updates = {}
+                _k_sub = _find_param_key(_params, 'subsample')
+                if _k_sub:
+                    _updates[_k_sub] = round(float(_rng.uniform(0.65, 0.9)), 3)
+                    _k_freq = _find_param_key(_params, 'subsample_freq')
+                    if _k_freq:  # LightGBM: subsample діє лише якщо freq > 0
+                        _updates[_k_freq] = 1
+                else:
+                    _k_ms = _find_param_key(_params, 'max_samples')
+                    if _k_ms:
+                        _updates[_k_ms] = round(float(_rng.uniform(0.65, 0.9)), 3)
+                        _k_bs = _find_param_key(_params, 'bootstrap')
+                        if _k_bs:
+                            _updates[_k_bs] = True  # ExtraTrees за замовчуванням bootstrap=False
+
+                _k_col = _find_param_key(_params, 'colsample_bytree')
+                if _k_col:
+                    _updates[_k_col] = round(float(_rng.uniform(0.6, 0.9)), 3)
+                else:
+                    _k_mf = _find_param_key(_params, 'max_features')
+                    if _k_mf:
+                        _updates[_k_mf] = round(float(_rng.uniform(0.5, 0.9)), 3)
+
+                # Фолбек для моделей без bagging-подібних параметрів
+                if not _updates:
+                    _k_c = _find_param_key(_params, 'C')
+                    if _k_c:
+                        _base_c = _params.get(_k_c, 1.0)
+                        _updates[_k_c] = round(float(_base_c) * _rng.uniform(0.5, 1.5), 4)
+                    else:
+                        _k_lr = _find_param_key(_params, 'learning_rate')
+                        _base_lr = _params.get(_k_lr) if _k_lr else None
+                        if isinstance(_base_lr, (int, float)):
+                            _updates[_k_lr] = round(float(_base_lr) * _rng.uniform(0.8, 1.2), 5)
+
+                if _updates:
+                    try:
+                        estimator.set_params(**_updates)
+                    except Exception:
+                        _updates = {}  # Вкладений Pipeline міг не прийняти ключі напряму — безпечно ігноруємо
+                return estimator, _updates
+
+            _seen_counts = {}
+            _estimators = []
+            _diversity_notes = []
+
+            for _i, _name in enumerate(_member_names):
+                _seen_counts[_name] = _seen_counts.get(_name, 0) + 1
+                _occurrence = _seen_counts[_name]
+                _unique_name = f"{_name}__{_occurrence}" if _occurrence > 1 else _name
+                _unique_name = _unique_name.replace(" ", "_").replace("(", "").replace(")", "")
+
+                _clf = _clone_with_seed(_name, _i)
+
+                if _occurrence > 1:
+                    _clf, _applied = _diversify_repeat(_clf, _i)
+                    if _applied:
+                        _readable = ", ".join(f"{k.split('__')[-1]}={v}" for k, v in _applied.items())
+                        _diversity_notes.append(f"🎲 `{_name}` (повтор №{_occurrence}): {_readable}")
+                    else:
+                        _diversity_notes.append(f"⚠️ `{_name}` (повтор №{_occurrence}): підходящих параметрів для варіювання не знайдено — диверсифікація лише через random_state")
+
+                _is_native = _name in _native_names
+                _branch_prep = _preprocessor_native if _is_native else _preprocessor_ohe_safe
+
+                # Замість stateless FunctionTransformer(lambda ...)
+                # (який перевизначав категорії на кожному виклику і порівнював
+                # col.name з ІМЕНАМИ без урахування "cat__"-префіксів від
+                # ColumnTransformer) — CategoricalCaster() з fit()-станом,
+                # що визначає категоріальні колонки за фактичним dtype
+                _branch_steps = [
+                    ('prep', _branch_prep),
+                    ('nan_catch', _nan_catcher) if not _is_native else ('noop1', 'passthrough'),
+                    ('cat_cast', CategoricalCaster()) if _is_native else ('noop2', 'passthrough'),
+                    ('sel', _feat_sel)
+                ]
+
+                if global_config["use_smote"]:
+                    _branch_steps.append(('smote', SMOTE(random_state=GLOBAL_SEED + _i)))
+
+                _pure_estimator = _clf.steps[-1][1] if isinstance(_clf, ImbPipeline) else _clf
+                _branch_steps.append(('clf', _pure_estimator))
+
+                _branch_pipeline = ImbPipeline(_branch_steps)
+                _estimators.append((_unique_name, _branch_pipeline))
+
+            _voting_clf = VotingClassifier(estimators=_estimators, voting='soft', n_jobs=1)
+            _voting_clf.fit(_X_train_res, _y_train_res)
+
+            _ensemble_score = balanced_accuracy_score(_y_valid_res, _voting_clf.predict(_X_valid_res))
+            _hitl_score = balanced_accuracy_score(_y_valid_res, hitl_pipeline.predict(_X_valid_res))
+
+            # Раніше ultimate_pipeline = _voting_clf
+            # напряму — сирий VotingClassifier НЕ має .named_steps, тому
+            # shap_execution / create_submission / mlops_serialization
+            # (усі роблять .named_steps['classifier']) впадали з AttributeError
+            # одразу, як тільки ансамбль ставав активним ultimate_pipeline.
+            # Тривіальна обгортка в один крок відновлює сумісність
+            ultimate_pipeline = ImbPipeline([('classifier', _voting_clf)])
+            ultimate_pipeline_label = f"Voting Ensemble ({', '.join(_member_names)})"
+
+        _theme = mo.app_meta().theme
+        _template, _text_color = ("plotly_dark", "white") if _theme == "dark" else ("plotly_white", "#1f2937")
+
+        _fig_compare = go.Figure(go.Bar(
+            x=["Одна модель\n(Optuna+HITL)", "Voting Ensemble"],
+            y=[_hitl_score, _ensemble_score],
+            marker_color=["#3b82f6", "#10b981" if _ensemble_score >= _hitl_score else "#ef4444"],
+            text=[f"{_hitl_score:.5f}", f"{_ensemble_score:.5f}"],
+            textposition="auto",
+        ))
+        _fig_compare.update_layout(template=_template, paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', title=dict(text="<b>🗳️ Ансамбль vs Одна модель (holdout)</b>", x=0.5, font=dict(color=_text_color, size=16)), height=350, margin=dict(t=60, b=40, l=20, r=20), showlegend=False)
+
+        _delta = _ensemble_score - _hitl_score
+        _verdict = (
+            f"✅ **Ансамбль переміг!** Приріст: `+{_delta:.5f}` Balanced Accuracy на holdout. `ultimate_pipeline` оновлено на ансамбль."
+            if _delta > 0 else
+            f"⚠️ **Ансамбль НЕ покращив holdout-результат** (`{_delta:+.5f}`). Це трапляється — іноді одна добре налаштована модель уже близька до оптимуму. `ultimate_pipeline` все одно оновлено на ансамбль; якщо хочете повернутись до одиночної моделі — оберіть 'Не використовувати' вище."
+        )
+
+        mo.output.append(mo.vstack([
+            mo.md(f"### 🗳️ Результат ансамблю: {', '.join(_member_names)}"),
+            mo.ui.plotly(_fig_compare),
+            mo.md(f"> {_verdict}"),
+            mo.md("**Диверсифікація повторів:**\n\n" + "\n\n".join(_diversity_notes)) if _diversity_notes else mo.md(""),
+        ]))
+    return ultimate_pipeline, ultimate_pipeline_label
+
+
+@app.cell(hide_code=True)
+def header_ensemble(mo):
+    mo.md("""
+    <h2 align="center"><b>♻️ 5. Калібрування порогів <i>(Cost-Sensitive Thresholding)</i></b></h2>
     """)
     return
 
@@ -1268,7 +1698,6 @@ def header_thresholds(mo):
 def threshold_optimization(
     X_valid,
     balanced_accuracy_score,
-    champion_selector,
     classification_report,
     confusion_matrix,
     f1_score,
@@ -1279,10 +1708,11 @@ def threshold_optimization(
     px,
     style_dataframe,
     ultimate_pipeline,
+    ultimate_pipeline_label,
     y_valid,
 ):
     mo.stop(not ultimate_pipeline, mo.md("⏳ **Очікування:** Спочатку завершіть оптимізацію та налаштування архітектури у Блоках 3 та 4."))
-    _selected_name = champion_selector.value
+    _selected_name = ultimate_pipeline_label
 
     with mo.status.spinner("Аналіз розподілу ймовірностей на валідаційній вибірці..."):
         _y_pred_proba = ultimate_pipeline.predict_proba(X_valid)[:, 1] if hasattr(ultimate_pipeline, "predict_proba") else (1 / (1 + np.exp(-ultimate_pipeline.decision_function(X_valid))) if hasattr(ultimate_pipeline, "decision_function") else ultimate_pipeline.predict(X_valid))
@@ -1309,7 +1739,7 @@ def threshold_optimization(
     _df_report = pd.DataFrame(classification_report(y_valid, _y_pred_opt, target_names=['Залишився (0)', 'Відтік (1)'], output_dict=True, zero_division=0)).T.rename(columns={'precision': 'Точність (Precision)', 'recall': 'Повнота (Recall)', 'f1-score': 'F1-Міра', 'support': "Об'єм (Support)"})
     _df_report.index = _df_report.index.map(lambda x: {'accuracy': 'Точність (Accuracy)', 'macro avg': 'Середнє макро', 'weighted avg': 'Середнє зважене'}.get(x, x))
     if 'Точність (Accuracy)' in _df_report.index: _df_report.loc['Точність (Accuracy)', ['Точність (Precision)', 'Повнота (Recall)']] = np.nan
-    for col in _df_report.columns: _df_report[col] = _df_report[col].apply(lambda x: f"{int(x)}" if col == "Об'єм (Support)" and pd.notnull(x) else (f"{x:.3f}" if pd.notnull(x) else ""))
+    for _col in _df_report.columns: _df_report[_col] = _df_report[_col].apply(lambda x: f"{int(x)}" if _col == "Об'єм (Support)" and pd.notnull(x) else (f"{x:.3f}" if pd.notnull(x) else ""))
 
     _report_ui = mo.Html(f"<div style='background: rgba(128,128,128,0.05); border: 1px solid {_border}; padding: 15px; border-radius: 8px; margin-top: 15px;'><b style='color: {_text};'>📋 ФІНАЛЬНІ МЕТРИКИ КЛАСИФІКАЦІЇ:</b><br><br>{style_dataframe(_df_report, show_index=True, text_align='center')}</div>")
 
@@ -1336,19 +1766,31 @@ def header_xai(mo):
 def shap_execution(
     GLOBAL_SEED,
     X_train,
-    champion_selector,
     mo,
     pd,
     plt,
     shap,
     shap_tree,
     ultimate_pipeline,
+    ultimate_pipeline_label,
 ):
     mo.stop(not ultimate_pipeline, mo.md("⏳ Очікування ультимативного пайплайну..."))
-    _selected_name = champion_selector.value
+    _selected_name = ultimate_pipeline_label
     _model = ultimate_pipeline.named_steps['classifier']
 
-    if not any(kw in _selected_name for kw in ["Forest", "XGBoost", "LightGBM", "Gradient", "Tree"]):
+    # 🛠️ ЗМІНЕНО: явна перевірка на VotingClassifier ПЕРЕД keyword-фільтром.
+    # Підпис ансамблю ("Voting Ensemble (XGBoost (OHE), ...)") міститиме назви
+    # алгоритмів-учасників — keyword-фільтр нижче помилково пропустив би це
+    # як "підтримувану" модель і TreeExplainer впав би на VotingClassifier,
+    # який не є деревом.
+    if type(_model).__name__ == "VotingClassifier":
+        mo.output.append(mo.md(
+            "⚠️ SHAP TreeExplainer не підтримує ансамблі (`VotingClassifier`) напряму — "
+            "у нього немає єдиної структури дерева для аналізу.\n\n"
+            "Щоб побачити пояснюваність окремої моделі, оберіть **'Не використовувати'** "
+            "у розділі 4.5 (Ансамбль-Білдер) і поверніться сюди."
+        ))
+    elif not any(kw in _selected_name for kw in ["Forest", "XGBoost", "LightGBM", "Gradient", "Tree"]):
         mo.output.append(mo.md(f"⚠️ Модель `{_selected_name}` не підтримує швидкий SHAP TreeExplainer."))
     else:
         with mo.status.spinner("Квантова пояснюваність: Обчислюємо вектори Шеплі..."):
@@ -1447,25 +1889,25 @@ def create_submission(
     y_train_full,
 ):
     with mo.status.spinner(title="🔥 Перенавчання Ультимативного Пайплайну на ВСІХ даних..."):
-        final_pipeline = clone(ultimate_pipeline)
-        final_pipeline.fit(X_train_full, y_train_full)
+        _final_pipeline = clone(ultimate_pipeline)
+        _final_pipeline.fit(X_train_full, y_train_full)
         clear_vram(device)
 
-        X_test_final = df_test.drop(columns=['index']) if 'index' in df_test.columns else df_test
-        test_index = df_test['index'] if 'index' in df_test.columns else df_test.index
+        _X_test_final = df_test.drop(columns=['index']) if 'index' in df_test.columns else df_test
+        _test_index = df_test['index'] if 'index' in df_test.columns else df_test.index
 
-        test_preds = (final_pipeline.predict_proba(X_test_final)[:, 1] >= optimal_threshold).astype(int) if hasattr(final_pipeline, "predict_proba") else final_pipeline.predict(X_test_final)
+        _test_preds = (_final_pipeline.predict_proba(_X_test_final)[:, 1] >= optimal_threshold).astype(int) if hasattr(_final_pipeline, "predict_proba") else _final_pipeline.predict(_X_test_final)
 
-        submission_path = 'submission_ultimate.csv'
-        pd.DataFrame({'index': test_index, 'y': test_preds}).to_csv(submission_path, index=False)
+        _submission_path = 'submission_ultimate.csv'
+        pd.DataFrame({'index': _test_index, 'y': _test_preds}).to_csv(_submission_path, index=False)
 
     _theme = mo.app_meta().theme
     _bg, _border = ("#1f2937", "#4b5563") if _theme == "dark" else ("#f9fafb", "#e5e7eb")
 
-    with open(submission_path, "rb") as _f: _csv_data = _f.read()
-    _download_btn = mo.download(data=_csv_data, filename=submission_path, label="📥 Завантажити submission_ultimate.csv", mimetype="text/csv")
+    with open(_submission_path, "rb") as _f: _csv_data = _f.read()
+    _download_btn = mo.download(data=_csv_data, filename=_submission_path, label="📥 Завантажити submission_ultimate.csv", mimetype="text/csv")
 
-    mo.output.append(mo.md(f"""<div style="padding: 20px; border: 1px solid {_border}; border-radius: 8px; background-color: {_bg}; margin-top: 15px; margin-bottom: 15px;"><h3 style="margin-top: 0;">✅ Фінальний етап успішно завершено!</h3><p style="margin-bottom: 8px;"><b>1. Модель:</b> Пайплайн <code>{type(final_pipeline.named_steps['classifier']).__name__}</code> перенавчено на всіх <b>{X_train_full.shape[0]}</b> рядках тренувального набору.</p><p style="margin-bottom: 8px;"><b>2. Поріг:</b> Застосовано калібрований поріг <code>{optimal_threshold:.3f}</code> з розділу 5.</p><p style="margin-bottom: 15px;"><b>3. Прогноз:</b> Згенеровано прогнози для <b>{X_test_final.shape[0]}</b> клієнтів із валідаційного набору.</p>{_download_btn}</div>"""))
+    mo.output.append(mo.md(f"""<div style="padding: 20px; border: 1px solid {_border}; border-radius: 8px; background-color: {_bg}; margin-top: 15px; margin-bottom: 15px;"><h3 style="margin-top: 0;">✅ Фінальний етап успішно завершено!</h3><p style="margin-bottom: 8px;"><b>1. Модель:</b> Пайплайн <code>{type(_final_pipeline.named_steps['classifier']).__name__}</code> перенавчено на всіх <b>{X_train_full.shape[0]}</b> рядках тренувального набору.</p><p style="margin-bottom: 8px;"><b>2. Поріг:</b> Застосовано калібрований поріг <code>{optimal_threshold:.3f}</code> з розділу 5.</p><p style="margin-bottom: 15px;"><b>3. Прогноз:</b> Згенеровано прогнози для <b>{_X_test_final.shape[0]}</b> клієнтів із валідаційного набору.</p>{_download_btn}</div>"""))
     return
 
 
@@ -1497,20 +1939,20 @@ def final_conclusions(
     _final_params = getattr(_classifier, "get_params", lambda: {})()
 
     # Функція безпечного вилучення та форматування чисел
-    def safe_get(d, key):
+    def _safe_get(d, key):
         val = d.get(key, "N/A")
         return round(val, 4) if isinstance(val, float) else val
 
-    _opt_sub = safe_get(best_params, 'subsample')
-    _fin_sub = safe_get(_final_params, 'subsample')
-    _opt_col = safe_get(best_params, 'colsample_bytree')
-    _fin_col = safe_get(_final_params, 'colsample_bytree')
-    _opt_dep = safe_get(best_params, 'max_depth')
-    _fin_dep = safe_get(_final_params, 'max_depth')
-    _opt_est = safe_get(best_params, 'n_estimators')
-    _fin_est = safe_get(_final_params, 'n_estimators')
-    _opt_lr  = safe_get(best_params, 'learning_rate')
-    _fin_lr  = safe_get(_final_params, 'learning_rate')
+    _opt_sub = _safe_get(best_params, 'subsample')
+    _fin_sub = _safe_get(_final_params, 'subsample')
+    _opt_col = _safe_get(best_params, 'colsample_bytree')
+    _fin_col = _safe_get(_final_params, 'colsample_bytree')
+    _opt_dep = _safe_get(best_params, 'max_depth')
+    _fin_dep = _safe_get(_final_params, 'max_depth')
+    _opt_est = _safe_get(best_params, 'n_estimators')
+    _fin_est = _safe_get(_final_params, 'n_estimators')
+    _opt_lr  = _safe_get(best_params, 'learning_rate')
+    _fin_lr  = _safe_get(_final_params, 'learning_rate')
 
     # Збираємо Markdown частинами, щоб f-strings не конфліктували з LaTeX фігурними дужками { }
     _part_1 = f"""
@@ -1616,14 +2058,18 @@ def mlops_ui_controls(
     master_registry,
     mo,
     trained_models,
+    ultimate_pipeline_label,
 ):
     _export_options = {}
 
     # А) Додаємо Оптимізовану модель (якщо вона існує) нагору з VIP-статусом
     if final_tuned_pipeline is not None:
-        _tuned_name = champion_selector.value
-        _mod_id = master_registry[_tuned_name][0]
-        _export_options[f"🐋 #{_mod_id:02d} {_tuned_name} (Optuna/HITL Tuned 🔱)"] = {"name": _tuned_name, "is_tuned": True}
+        _champion_name = champion_selector.value  # потрібен ЛИШЕ для пошуку mod_id у master_registry
+        _mod_id = master_registry[_champion_name][0]
+        # 🛠️ ЗМІНЕНО: у назві опції показуємо ultimate_pipeline_label — якщо
+        # активний ансамбль (розділ 4.5), тут буде "Voting Ensemble (...)",
+        # а не назва одного алгоритму, що раніше вводило в оману.
+        _export_options[f"🐋 #{_mod_id:02d} {ultimate_pipeline_label} (Optuna/HITL Tuned 🔱)"] = {"name": ultimate_pipeline_label, "is_tuned": True}
 
     # Б) Далі додаємо всі базові натреновані моделі з Лідерборду
     _sorted_baselines = sorted(
@@ -1728,8 +2174,8 @@ def mlops_serialization(
             "expected_columns": list(X_train.columns),
             "dtypes": _dtypes_dict
         }
-        with open(_schema_path, "w", encoding="utf-8") as f:
-            json.dump(_features_schema, f, indent=4, ensure_ascii=False)
+        with open(_schema_path, "w", encoding="utf-8") as _f:
+            json.dump(_features_schema, _f, indent=4, ensure_ascii=False)
 
         # Безпечна генерація JSON без NaN
         _sample_row = X_train.iloc[0].to_dict()
@@ -1790,8 +2236,8 @@ def mlops_serialization(
 
             try:
                 pipeline = joblib.load(MODEL_PATH)
-                with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
-                    schema = json.load(f)
+                with open(SCHEMA_PATH, "r", encoding="utf-8") as _f:
+                    schema = json.load(_f)
                     expected_dtypes = schema.get("dtypes", {{}})
                     expected_columns = schema.get("expected_columns", [])
                     is_tuned = schema.get("is_optuna_tuned", False)
@@ -1851,8 +2297,8 @@ def mlops_serialization(
                 uvicorn.run(app, host=api_host, port=api_port)
         """).strip()
 
-        with open(_api_path, "w", encoding="utf-8") as f:
-            f.write(_api_content)
+        with open(_api_path, "w", encoding="utf-8") as _f:
+            _f.write(_api_content)
 
         # =====================================================================
         # 🛠️ ГЕНЕРАЦІЯ DOCKERFILE
@@ -1870,8 +2316,8 @@ def mlops_serialization(
             CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
         """).strip()
 
-        with open(_docker_path, "w", encoding="utf-8") as f:
-            f.write(_docker_content)
+        with open(_docker_path, "w", encoding="utf-8") as _f:
+            _f.write(_docker_content)
 
         # =====================================================================
         # 📊 ЗБІР СТАТИСТИКИ ТА ПАРАМЕТРІВ (Інтегровано логіку ДЗ №5)
@@ -1918,10 +2364,10 @@ def mlops_serialization(
         _arch_text = "\n                 ".join(_arch_lines)
         _origin_status = "🔱 Ультимативний Пайплайн (Optuna + HITL)" if _is_tuned else "🧧 Базова (З Лідерборду)"
 
-        with open(_model_path, "rb") as f: _model_bytes = f.read()
-        with open(_schema_path, "rb") as f: _schema_bytes = f.read()
-        with open(_api_path, "rb") as f: _api_bytes = f.read()
-        with open(_docker_path, "rb") as f: _docker_bytes = f.read()
+        with open(_model_path, "rb") as _f: _model_bytes = _f.read()
+        with open(_schema_path, "rb") as _f: _schema_bytes = _f.read()
+        with open(_api_path, "rb") as _f: _api_bytes = _f.read()
+        with open(_docker_path, "rb") as _f: _docker_bytes = _f.read()
 
         _download_model_btn = mo.download(data=_model_bytes, filename=os.path.basename(_model_path), label="☯️ .joblib (Пайплайн)")
         _download_schema_btn = mo.download(data=_schema_bytes, filename="features_schema.json", label="✡️ .json (Схема)")
